@@ -30,7 +30,7 @@ jobs:
   forecast:
     name: Generate forecasts and upload website
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 150
 
     env:
       SNOW_MAP_THEME: 'slate'
