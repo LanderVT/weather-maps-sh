@@ -23,6 +23,12 @@ jobs:
       PYTHONUNBUFFERED: '1'
       MPLBACKEND: Agg
       SNOW_MAP_THEME: slate
+      SNOW_MAP_FORMAT: png
+      SNOW_PROJECTED_RELIEF: '1'
+      SNOW_CACHE_DIR: ${{ github.workspace }}/_weather_cache
+      SNOW_DATA_CACHE_MB: '1000'
+      SNOW_RENDER_CACHE_MB: '500'
+      SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
       HYBRID_GRID_STEP: '0.008'
       HYBRID_DPI: '200'
       HYBRID_MIN_MODELS: '2'
@@ -39,6 +45,7 @@ jobs:
       ICON_D2_TEMPERATURE: '1'
       GFS_AREAS: alps
       GFS_N_DAYS: '7'
+      GFS_GROUND_SNOW: '0'
       GFS_DPI: '150'
       GFS_EXTRA_DPI: '150'
       GFS_GRID_STEP_ALPS: '0.008'
@@ -58,10 +65,42 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install numpy scipy matplotlib requests xarray netCDF4 eccodes cfgrib cartopy pillow
+      - name: Set cache epoch
+        id: epoch
+        run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      - name: Restore terrain and cartography
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: |
+            _weather_cache/data/dem_tiles
+            _weather_cache/data/esri_tiles
+            _weather_cache/data/dem_z*.npy
+            _weather_cache/cartopy
+          key: snow-terrain-v3-${{ runner.os }}-${{ hashFiles('weather_regions.py', 'map_style_reference.py', '.github/workflows/*.yml', '.github/workflows/*.yaml') }}-${{ steps.epoch.outputs.day }}
+          restore-keys: |
+            snow-terrain-v3-${{ runner.os }}-${{ hashFiles('weather_regions.py', 'map_style_reference.py', '.github/workflows/*.yml', '.github/workflows/*.yaml') }}-
+      - name: Restore model downloads and complete forecast cache
+        id: weather-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: |
+            _weather_cache/data/*.grib2
+            _weather_cache/data/*.grib
+            _weather_cache/data/*.bz2
+            _weather_cache/data/*.nc
+            _weather_cache/data/horizontal_constants*
+            _weather_cache/rendered
+            _weather_cache/bundles
+          key: snow-models-v3-${{ runner.os }}-${{ hashFiles('*.py', 'logo-sneeuwhoogte.png') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            snow-models-v3-${{ runner.os }}-${{ hashFiles('*.py', 'logo-sneeuwhoogte.png') }}-
       - name: Validate code and offline tests
         run: |
           python run_forecast.py --check
           python test_weather_update.py
+          python test_weather_optimization.py
           python alpine_snow_tables.py self-test
       - name: Prepare numerical capture hooks
         run: |
@@ -74,6 +113,20 @@ jobs:
           if ! python alpine_snow_tables.py build; then
             echo '::warning::Alpine snow tables unavailable; publishing map panels only.'
           fi
+      - name: Save recent model downloads and forecast cache
+        if: steps.weather-cache.outputs.cache-primary-key != '' && steps.weather-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            _weather_cache/data/*.grib2
+            _weather_cache/data/*.grib
+            _weather_cache/data/*.bz2
+            _weather_cache/data/*.nc
+            _weather_cache/data/horizontal_constants*
+            _weather_cache/rendered
+            _weather_cache/bundles
+          key: ${{ steps.weather-cache.outputs.cache-primary-key }}
       - name: Upload site
         uses: actions/upload-pages-artifact@v4
         with:
