@@ -1,4 +1,4 @@
-"""Cloud runner: Hybrid + ECMWF + ICON-D2 + ICON-CH2 -> GitHub Pages.
+"""Cloud runner: Hybrid + ECMWF + ICON-D2 + GFS -> GitHub Pages.
 
 Runs the original science scripts in an isolated HOME, never uploads GRIB/NetCDF
 or intermediate arrays. Every publish is a new self-contained website; there is
@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+from weather_regions import REGION_NAMES
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / "_run"
@@ -28,29 +29,15 @@ SOURCES = (
     "SnowDays_ICON-CH1.py", "SnowDays_ICON-CH2.py",
     "SnowDays_ICON-D2.py", "SnowDays_ECMWF.py", "run_ecmwf.py",
     "SnowAll_ICON-D2.py", "run_icon_d2.py", "icon_d2_temperature.py",
-    "run_icon_ch2.py",
+    "SnowDays_GFS.py", "run_gfs.py", "dwd_icon_native.py",
+    "weather_regions.py", "map_style_reference.py", "snow_dark_adapter.py",
+    "alpine_snow_tables.py", "enable_alpine_capture.py",
 )
-MODELS = ("hybrid", "ecmwf", "icon_d2", "icon_ch2")
+MODELS = ("hybrid", "ecmwf", "icon_d2", "gfs")
 MODEL_NAMES = {
     "hybrid": "Hybrid Model", "ecmwf": "ECMWF Model",
-    "icon_d2": "ICON-D2 Model", "icon_ch2": "ICON-CH2 Model"
+    "icon_d2": "ICON-D2 Model", "gfs": "GFS Model"
 }
-# Five official Alpine webcam pages. These are regular links, not live embeds,
-# so the images remain lightweight and the website requires no third-party JS.
-# To add/remove a camera later, edit only this list.
-HYBRID_WEBCAMS = (
-    {"name": "Chamonix", "lon": 6.870, "lat": 45.924,
-     "url": "https://www.chamonix.com/webcams"},
-    {"name": "Zermatt", "lon": 7.748, "lat": 46.020,
-     "url": "https://zermatt.swiss/en/info/webcams"},
-    {"name": "Engelberg / Titlis", "lon": 8.407, "lat": 46.819,
-     "url": "https://www.engelberg.ch/webcams/"},
-    {"name": "St. Anton", "lon": 10.264, "lat": 47.129,
-     "url": "https://www.stantonamarlberg.com/en/webcams"},
-    {"name": "Val Gardena", "lon": 11.719, "lat": 46.575,
-     "url": "https://www.valgardena.it/en/webcams/"},
-)
-
 GROUPS = (
     "Sneeuwval per dag", "Cumulatieve sneeuwval", "Nieuwe sneeuw op de grond",
     "Sneeuwgrens", "Vorstgrens", "Temperatuur 1500 m", "Temperatuur 2000 m", "Temperatuur 3000 m",
@@ -108,11 +95,11 @@ def display_title(name: str) -> str:
     from zoneinfo import ZoneInfo
 
     stem = Path(name).stem
-    match = re.search(r"_(alps|full)_(\d{8})_(\d{2})z_f(\d{3})(?:-(\d{3}))?", stem)
+    match = re.search(r"_(alps_west|alps_east|alps|full)_(\d{8})_(\d{2})z_f(\d{3})(?:-(\d{3}))?", stem)
     if not match:
         return stem.replace("_", " ")
     area, ymd, hour, start, end = match.groups()
-    region = "Alpen" if area == "alps" else "West-Europa"
+    region = "West-Europa" if area == "full" and stem.startswith("icon_d2_") else REGION_NAMES.get(area, area)
     run = datetime.strptime(ymd + hour, "%Y%m%d%H").replace(tzinfo=timezone.utc)
     tz = ZoneInfo("Europe/Brussels")
     days = ("ma", "di", "wo", "do", "vr", "za", "zo")
@@ -127,82 +114,9 @@ def display_title(name: str) -> str:
             f"- {label(run + timedelta(hours=int(end)))}")
 
 
-# The fallback box is calibrated for the fixed Alpine map layout rendered
-# by SnowDays_ICON-CH2.py (13.5 x 8.1 in, PlateCarree, cropped PNG).  It is
-# only used if the optional sidecar written by SnowHybrid.py is missing or
-# malformed.  Prefer precise georeferencing whenever possible.
-HYBRID_ALPS_FALLBACK_BOX = (0.7, 5.5, 98.6, 80.0)
-HYBRID_ALPS_EXTENT = (5.0, 16.8, 43.6, 49.0)
-
-
-def webcam_pin_links(source: Path) -> str:
-    """Create five clickable camera markers on the Hybrid PNG.
-
-    An exact crop calibration is read from each *.png.geo.json sidecar.
-    Previous versions silently returned zero markers if the sidecar was
-    missing. Fall back to the known fixed Alpen map layout instead, while
-    logging the issue so it is diagnosable from GitHub Actions.
-    """
-    meta_path = Path(str(source) + '.geo.json')
-    calibration = None
-    source_type = 'exact'
-
-    if meta_path.is_file():
-        try:
-            data = json.loads(meta_path.read_text(encoding='utf-8'))
-            left, top, width, height = map(float, data['plot_box_pct'])
-            west, east, south, north = map(float, data['extent_lonlat'])
-            if not (east > west and north > south and width > 0 and height > 0
-                    and 0 <= left <= 100 and 0 <= top <= 100
-                    and left + width <= 100.5 and top + height <= 100.5):
-                raise ValueError('Invalid crop calibration')
-            calibration = (left, top, width, height, west, east, south, north)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            print(f'WAARSCHUWING: ongeldige webcam-georeferentie voor {source.name}: {exc}', flush=True)
-
-    if calibration is None:
-        if '_alps_' not in source.name.lower():
-            print(f'WAARSCHUWING: geen webcam-georeferentie voor {source.name}', flush=True)
-            return ''
-        left, top, width, height = HYBRID_ALPS_FALLBACK_BOX
-        west, east, south, north = HYBRID_ALPS_EXTENT
-        calibration = (left, top, width, height, west, east, south, north)
-        source_type = 'fallback'
-        print(f'Webcams: {source.name}: geen bruikbare .geo.json; '
-              'benaderde Alpenpositie gebruikt', flush=True)
-
-    def render(cal):
-        left, top, width, height, west, east, south, north = cal
-        links = []
-        for cam in HYBRID_WEBCAMS:
-            if not (west <= cam['lon'] <= east and south <= cam['lat'] <= north):
-                continue
-            x = left + (cam['lon'] - west) / (east - west) * width
-            y = top + (north - cam['lat']) / (north - south) * height
-            if not (0 <= x <= 100 and 0 <= y <= 100):
-                continue
-            url = escape(cam['url'], quote=True)
-            name = escape(cam['name'], quote=True)
-            links.append(
-                f'<a class="webcam-pin" href="{url}" target="_blank" '
-                f'rel="noopener noreferrer" title="Webcam {name}" '
-                f'aria-label="Webcam {name} openen in nieuw tabblad" '
-                f'style="left:{x:.4f}%;top:{y:.4f}%">'
-                f'<span aria-hidden="true">📷</span></a>'
-            )
-        return links
-
-    links = render(calibration)
-    # A sidecar may be valid structurally but have the wrong geographic
-    # extent, leaving no camera visible. Recover on known Alpine maps.
-    if not links and source_type == 'exact' and '_alps_' in source.name.lower():
-        left, top, width, height = HYBRID_ALPS_FALLBACK_BOX
-        west, east, south, north = HYBRID_ALPS_EXTENT
-        links = render((left, top, width, height, west, east, south, north))
-        print(f'Webcams: {source.name}: zijbestand bevat geen camerapunten; '
-              'benaderde Alpenpositie gebruikt', flush=True)
-    print(f'Webcams {source.name}: {len(links)} symbolen', flush=True)
-    return ''.join(links)
+def map_region(name: str) -> str:
+    match = re.search(r"_(alps_west|alps_east|alps|full)_\d{8}_\d{2}z", name)
+    return match.group(1) if match else "alps"
 
 
 def collect_models(errors: dict[str, str]) -> dict[str, dict]:
@@ -247,24 +161,40 @@ def make_site(errors: dict[str, str] | None = None) -> str:
     SITE.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc)
 
-    total_bytes = sum(
-        p.stat().st_size for m in results.values() for p in m["images"]
-    )
-    if total_bytes > 750_000_000:
-        # Avoid attempting to publish an oversized GitHub Pages artifact.
-        for model, result in results.items():
-            result["available"] = False
-            result["error"] = "Kaarten samen >750 MB: verlaag resolutie/DPI"
-            result["images"] = []
-            result["metadata"] = {}
-
+    # GitHub Pages has a 1 GB site limit. Compact published PNGs when needed,
+    # keeping map names and links stable; the original numeric fields are untouched.
+    from PIL import Image
+    total_bytes = sum(p.stat().st_size for m in results.values() for p in m['images'])
+    compact = total_bytes > 650_000_000
+    print(f'Publishing PNGs: {total_bytes/1e6:.1f} MB raw; compact={compact}',flush=True)
     for model, result in results.items():
-        if result["available"]:
-            destination = SITE / "maps" / model
+        if result['available']:
+            destination = SITE / 'maps' / model
             destination.mkdir(parents=True, exist_ok=True)
-            for source in result["images"]:
-                shutil.copy2(source, destination / source.name)
-
+            for source in result['images']:
+                target = destination / source.name
+                if compact:
+                    # PNG palette compression (256 colors) is a display-only
+                    # fallback. Preserve opaque dark theme and crisp text.
+                    with Image.open(source) as im:
+                        rgb=im.convert('RGB')
+                        rgb.quantize(colors=256, method=Image.Quantize.FASTOCTREE,
+                                     dither=Image.Dither.NONE).save(target,optimize=True)
+                else:
+                    shutil.copy2(source,target)
+    total_bytes = sum(p.stat().st_size for p in SITE.rglob('*.png'))
+    if total_bytes > 750_000_000:
+        # Preserve as many complete model panels as possible, rather than
+        # wiping the website. Largest optional panels are removed first.
+        for model in sorted(MODELS,key=lambda m:sum(p.stat().st_size for p in (SITE/'maps'/m).glob('*.png')),reverse=True):
+            if total_bytes <= 750_000_000: break
+            dest=SITE/'maps'/model
+            size=sum(p.stat().st_size for p in dest.glob('*.png'))
+            if not size: continue
+            shutil.rmtree(dest)
+            total_bytes-=size
+            results[model].update(available=False,error='Site size limit exceeded; lower model DPI',images=[],metadata={})
+    
     successes = sum(int(r["available"]) for r in results.values())
     overall = "ok" if successes == len(MODELS) else "partial" if successes > 0 else "error"
     status = {
@@ -292,25 +222,35 @@ def make_site(errors: dict[str, str] | None = None) -> str:
         result = results[model]
         meta = result["metadata"]
         good = result["available"]
-        groups = {name: [] for name in GROUPS}
         if good:
-            for source in result["images"]:
+            area_order = list(dict.fromkeys(map_region(p.name) for p in result['images']))
+            area_order = [a for a in REGION_NAMES if a in area_order] + [a for a in area_order if a not in REGION_NAMES]
+            groups = {a: {name: [] for name in GROUPS} for a in area_order}
+            for source in result['images']:
+                area = map_region(source.name)
                 name = escape(source.name, quote=True)
                 label = escape(display_title(source.name))
                 url = f"maps/{model}/{name}"
-                cameras = webcam_pin_links(source) if model == "hybrid" else ""
-                groups[map_group(source.name)].append(
+                groups[area][map_group(source.name)].append(
                     f'<article class="map-card"><div class="map-frame">'
                     f'<a class="map-image-link" href="{url}" target="_blank" rel="noopener">'
                     f'<img loading="lazy" src="{url}?v={int(now.timestamp())}" alt="{label}"></a>'
-                    f'{cameras}</div><p>{label}</p></article>'
+                    f'</div><p>{label}</p></article>'
                 )
-        if good:
-            sections = "".join(
-                f'<section class="map-group"><h2>{escape(group)}</h2>'
-                f'<div class="grid">{"".join(cards)}</div></section>'
-                for group, cards in groups.items() if cards
-            )
+            region_views = []
+            for i, area in enumerate(area_order):
+                section = ''.join(
+                    f'<section class="map-group"><h2>{escape(group)}</h2>'
+                    f'<div class="grid">{"".join(cards)}</div></section>'
+                    for group,cards in groups[area].items() if cards
+                )
+                region_views.append(f'<div class="region-view" data-region="{area}" {"hidden" if i else ""}>{section}</div>')
+            if len(area_order)>1:
+                options=''.join(f'<option value="{a}">{escape(REGION_NAMES.get(a,a))}</option>' for a in area_order)
+                toolbar=f'<div class="region-toolbar"><label for="region-{model}">Kaartgebied</label><select id="region-{model}" class="region-select">{options}</select><span>▲ Skigebied</span></div>'
+            else:
+                toolbar=''
+            sections=toolbar+''.join(region_views)
             model_runs = meta.get("model_runs_utc", {})
             runs = ", ".join(
                 f"{escape(name)}: {escape(str(timestamp).replace('T', ' ')[:16])} UTC"
@@ -318,30 +258,20 @@ def make_site(errors: dict[str, str] | None = None) -> str:
             )
             if model == "hybrid":
                 intro = f"48 uur · {len(result['images'])} kaarten · {len(model_runs)} modellen"
-            elif model == "ecmwf":
-                regions = ", ".join("Alpen" if a == "alps" else "West-Europa" for a in meta.get("areas", []))
+            elif model in ("ecmwf", "gfs"):
+                regions = ", ".join(REGION_NAMES.get(a,a) for a in meta.get("areas", []))
                 intro = f"{escape(str(meta.get('days', 7)))} dagen · {regions} · {len(result['images'])} kaarten"
             elif model == "icon_d2":
-                regions = ", ".join("Alpen" if a == "alps" else "West-Europa" for a in meta.get("areas", []))
+                regions = ", ".join(REGION_NAMES.get(a,a) for a in meta.get("areas", []))
                 intro = (f"ICON-D2 · 48 uur · {regions} · {len(result['images'])} kaarten "
                          f"· sneeuw- en vorstgrens om de 6 uur")
-            elif model == "icon_ch2":
-                intro = (f"ICON-CH2 · {meta.get('days', 5)} dagen · Alpen "
-                         f"· {len(result['images'])} kaarten · 24-uurs sneeuwval en cumulatief")
             else:
                 intro = MODEL_NAMES[model]
             detail = f'<p class="detail">{runs}</p>' if runs else ""
-            webcam_toolbar = (
-                '<div class="webcam-toolbar">'
-                '<label><input type="checkbox" id="toggle-hybrid-webcams">'
-                ' 📷 Toon 5 webcams op de Hybrid-kaarten</label>'
-                '<span>Klik op een camera voor de officiële livebeelden.</span>'
-                '</div>'
-            ) if model == "hybrid" else ""
             markup = (
                 f'<p class="panel-intro">{intro}</p>{detail}'
                 f'<div class="model-status good">Nieuwe kaarten beschikbaar</div>'
-                f'{webcam_toolbar}{sections}'
+                f'{sections}'
             )
         else:
             markup = (
@@ -361,7 +291,7 @@ def make_site(errors: dict[str, str] | None = None) -> str:
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-<title>Sneeuwhoogte · Hybrid, ECMWF, ICON-D2 & ICON-CH2</title>
+<title>Sneeuwhoogte · Hybrid, ECMWF, ICON-D2 & GFS</title>
 <style>
 :root {{ color-scheme:light; font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif; }}
 * {{ box-sizing:border-box; }}
@@ -375,7 +305,7 @@ main {{ max-width:1240px; margin:0 auto; padding:22px 18px 60px; }}
 .tab:hover {{ background:#e8f0f9; }}
 .tab[aria-selected="true"] {{ background:#10396c; color:white; border-color:#10396c; }}
 .tab:focus-visible {{ outline:3px solid #3092c3; outline-offset:3px; }}
-.model-panel[hidden],.map-group[hidden] {{ display:none; }}
+.model-panel[hidden],.map-group[hidden],.region-view[hidden] {{ display:none; }}
 .panel-intro {{ font-size:1.08rem; font-weight:700; margin:0 0 4px; }}
 .detail {{ margin:0 0 16px; color:#5d6d82; font-size:.85rem; line-height:1.6; }}
 .model-status {{ padding:15px 18px; border-radius:9px; margin:18px 0; font-weight:650; }}
@@ -387,37 +317,32 @@ h2 {{ font-size:1.2rem; margin:34px 0 15px; }}
 .map-card img {{ display:block; width:100%; height:auto; }}
 .map-frame {{ position:relative; }}
 .map-image-link {{ display:block; }}
-.webcam-pin {{ position:absolute; z-index:3; transform:translate(-50%,-50%); width:28px; height:28px; display:none; align-items:center; justify-content:center; text-decoration:none; background:#fffef4; border:2px solid #135e88; border-radius:50%; box-shadow:0 1px 4px #0008; font-size:15px; line-height:1; }}
-.webcam-pin:hover {{ background:#d5f0ff; transform:translate(-50%,-50%) scale(1.16); z-index:4; }}
-.webcam-pin:focus-visible {{ outline:3px solid #ffa400; outline-offset:2px; }}
-#panel-hybrid.show-webcams .webcam-pin {{ display:flex; }}
-.webcam-toolbar {{ display:flex; gap:10px 20px; align-items:center; flex-wrap:wrap; margin:18px 0 10px; background:#fff; padding:12px 15px; border:1px solid #d8e2ee; border-radius:10px; }}
-.webcam-toolbar label {{ font-weight:750; cursor:pointer; }}
-.webcam-toolbar input {{ width:17px; height:17px; vertical-align:middle; accent-color:#10396c; }}
-.webcam-toolbar span {{ color:#516278; font-size:.84rem; }}
+.region-toolbar {{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 0;font-weight:700;}}
+.region-select {{font:inherit;padding:10px;border:1px solid #c5d3e3;border-radius:8px;background:white;color:#25415b;}}
+.region-toolbar span {{font-size:.8rem;color:#65758b;}}
 .map-card p {{ padding:0 14px; font-size:.83rem; color:#516278; overflow-wrap:anywhere; }}
 footer {{ max-width:1240px; margin:0 auto; color:#65758b; padding:0 18px 28px; font-size:.82rem; line-height:1.6; }}
 @media(max-width:600px) {{ .tabs .tab {{ flex:1; min-width:140px; }} }}
 </style>
 </head>
 <body>
-<header><h1>Sneeuwverwachting Alpen</h1>
-<p>Hybride voorspelling, ECMWF, ICON-D2 en ICON-CH2 als afzonderlijke modellen</p>
+<header><h1>Sneeuwverwachting Alpen &amp; West-Europa</h1>
+<p>Hybride voorspelling, ECMWF, ICON-D2 en GFS als afzonderlijke modellen</p>
 <p>Laatst verwerkt: {now_str}</p></header>
 <main>
 <nav class="tabs" role="tablist" aria-label="Kies het weermodel">
 <button type="button" id="tab-hybrid" class="tab" role="tab" aria-controls="panel-hybrid" aria-selected="true" data-model="hybrid">Hybrid Model</button>
 <button type="button" id="tab-ecmwf" class="tab" role="tab" aria-controls="panel-ecmwf" aria-selected="false" data-model="ecmwf">ECMWF Model</button>
 <button type="button" id="tab-icon_d2" class="tab" role="tab" aria-controls="panel-icon_d2" aria-selected="false" data-model="icon_d2">ICON-D2 Model</button>
-<button type="button" id="tab-icon_ch2" class="tab" role="tab" aria-controls="panel-icon_ch2" aria-selected="false" data-model="icon_ch2">ICON-CH2 Model</button>
+<button type="button" id="tab-gfs" class="tab" role="tab" aria-controls="panel-gfs" aria-selected="false" data-model="gfs">GFS Model</button>
 </nav>
 {''.join(panels)}
 </main>
-<footer>Experimentele sneeuwverwachting, geen officiële waarschuwing. Bronnen: Météo-France, GeoSphere Austria, MeteoSwiss, DWD en ECMWF. Controleer de modelrun en het actualiteitstijdstip.</footer>
+<footer>Experimentele sneeuwverwachting, geen officiële waarschuwing. Bronnen: Météo-France, GeoSphere Austria, MeteoSwiss, DWD, ECMWF en NOAA/NCEP (GFS). Controleer de modelrun en het actualiteitstijdstip.</footer>
 <script>
 function selectModel(model) {{
-  if (!['hybrid','ecmwf','icon_d2','icon_ch2'].includes(model)) model='hybrid';
-  for (const key of ['hybrid','ecmwf','icon_d2','icon_ch2']) {{
+  if (!['hybrid','ecmwf','icon_d2','gfs'].includes(model)) model='hybrid';
+  for (const key of ['hybrid','ecmwf','icon_d2','gfs']) {{
     document.getElementById('panel-'+key).hidden = key !== model;
     document.getElementById('tab-'+key).setAttribute('aria-selected', String(key === model));
   }}
@@ -428,14 +353,10 @@ for (const tab of document.querySelectorAll('button[data-model]')) {{
 }}
 window.addEventListener('hashchange', () => selectModel(location.hash.slice(1)));
 selectModel(location.hash.slice(1));
-const webcamCheckbox = document.getElementById('toggle-hybrid-webcams');
-const hybridPanel = document.getElementById('panel-hybrid');
-if (webcamCheckbox && hybridPanel) {{
-  // Start altijd met alle webcams verborgen, ook na browser-herstel.
-  webcamCheckbox.checked = false;
-  hybridPanel.classList.remove('show-webcams');
-  webcamCheckbox.addEventListener('change', () => {{
-    hybridPanel.classList.toggle('show-webcams', webcamCheckbox.checked);
+for (const select of document.querySelectorAll('.region-select')) {{
+  select.addEventListener('change', () => {{
+    const panel=select.closest('.model-panel');
+    panel.querySelectorAll('.region-view').forEach(view => view.hidden = view.dataset.region !== select.value);
   }});
 }}
 const updated = Date.parse({json.dumps(now.isoformat())});
@@ -452,13 +373,6 @@ if (Date.now() - updated > 6*60*60*1000) {{
 </script>
 </body></html>'''
     (SITE / "index.html").write_text(html, encoding="utf-8")
-    webcam_total = html.count('class="webcam-pin"')
-    hybrid_maps = len(results['hybrid']['images'])
-    print(f"WEB-CAM CONTROLE: {webcam_total} klikbare symbolen "
-          f"op {hybrid_maps} Hybrid-kaarten", flush=True)
-    if hybrid_maps and webcam_total == 0:
-        print('::warning::Webcams ontbreken op alle Hybrid-kaarten; '
-              'controleer de geo-metadata en run_forecast.py', flush=True)
     print(
         f"Website: {overall}; " + ", ".join(
             f"{MODEL_NAMES[m]} {len(results[m]['images'])} PNG" for m in MODELS
@@ -483,7 +397,7 @@ def check_sources() -> None:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         print(f"  Model script OK: {path.name}", flush=True)
-    for path in (ROOT / "SnowAll_ICON-D2.py", ROOT / "run_icon_d2.py", ROOT / "run_icon_ch2.py"):
+    for path in (ROOT / "SnowAll_ICON-D2.py", ROOT / "run_icon_d2.py", ROOT / "run_gfs.py"):
         spec = importlib.util.spec_from_file_location("check_" + path.stem.replace("-", "_"), path)
         if spec is None or spec.loader is None:
             raise RuntimeError("Cannot import " + path.name)
@@ -509,7 +423,7 @@ def main() -> None:
         shutil.rmtree(WORK)
     if SITE.exists():
         shutil.rmtree(SITE)
-    for folder in (MAPS / "hybrid", MAPS / "ecmwf", MAPS / "icon_d2", MAPS / "icon_ch2", WORK / "home", WORK / "tmp", WORK / "matplotlib"):
+    for folder in (MAPS / "hybrid", MAPS / "ecmwf", MAPS / "icon_d2", MAPS / "gfs", WORK / "home", WORK / "tmp", WORK / "matplotlib"):
         folder.mkdir(parents=True, exist_ok=True)
     errors: dict[str, str] = {}
     try:
@@ -523,12 +437,12 @@ def main() -> None:
             "HYBRID_OUTPUT_DIR": str(MAPS / "hybrid"),
             "ECMWF_OUTPUT_DIR": str(MAPS / "ecmwf"),
             "ICON_D2_OUTPUT_DIR": str(MAPS / "icon_d2"),
-            "ICON_CH2_OUTPUT_DIR": str(MAPS / "icon_ch2"),
+            "GFS_OUTPUT_DIR": str(MAPS / "gfs"),
             "PYTHONUNBUFFERED": "1",
             "MPLBACKEND": "Agg",
         })
         for model, script in (("hybrid", "SnowHybrid.py"), ("ecmwf", "run_ecmwf.py"),
-                              ("icon_d2", "run_icon_d2.py"), ("icon_ch2", "run_icon_ch2.py")):
+                              ("icon_d2", "run_icon_d2.py"), ("gfs", "run_gfs.py")):
             print(f"\n=== RUNNING {MODEL_NAMES[model]} ===", flush=True)
             try:
                 subprocess.run([sys.executable, str(ROOT / script)], cwd=ROOT, env=env, check=True)

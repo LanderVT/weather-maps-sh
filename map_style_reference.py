@@ -7,6 +7,8 @@ used by snow_dark_adapter.py for all 3 forecast tabs.
 """
 from __future__ import annotations
 from pathlib import Path
+from weather_regions import REGION_NAMES, RESORTS
+REGION_TITLE_OVERRIDES = {}
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import numpy as np
@@ -363,7 +365,11 @@ def add_cities(fig, ax, extent, area, logo_artist):
     w, e, s, n = extent
     visible = []
 
-    for name, lon, lat in CITIES:
+    resorts = RESORTS.get(area, [])
+    # Prioritize resort markers over a duplicate city name (e.g. Chamonix).
+    resort_names = {r[0] for r in resorts}
+    city_entries = resorts + [c for c in CITIES if c[0] not in resort_names]
+    for name, lon, lat in city_entries:
 
         if not (w < lon < e and s < lat < n):
             continue
@@ -384,15 +390,16 @@ def add_cities(fig, ax, extent, area, logo_artist):
         for city in visible
     }
 
+    priority_names = list(dict.fromkeys([r[0] for r in resorts] + list(PRIORITY_CITIES[area])))
     priority = [
         city_by_name[name]
-        for name in PRIORITY_CITIES[area]
+        for name in priority_names
         if name in city_by_name
     ]
 
     remaining = [
         city for city in visible
-        if city[0] not in PRIORITY_CITIES[area]
+        if city[0] not in priority_names
     ]
 
     chosen = []
@@ -519,7 +526,7 @@ def add_cities(fig, ax, extent, area, logo_artist):
                     CITY_FONT_DARK[area] if dark else CITY_FONT[area]
                 ),
                 fontweight="bold" if dark else "normal",
-                color="white" if dark else "#101010",
+                color="#f9d69b" if name in resort_names and dark else "white" if dark else "#101010",
                 zorder=41,
                 annotation_clip=False,
                 path_effects=[
@@ -553,9 +560,9 @@ def add_cities(fig, ax, extent, area, logo_artist):
             ax.plot(
                 lon,
                 lat,
-                "o",
-                markersize=3.8 if dark else 2.8,
-                markerfacecolor="white" if dark else "black",
+                "^" if name in resort_names else "o",
+                markersize=5.0 if name in resort_names else 3.8 if dark else 2.8,
+                markerfacecolor="#f9d69b" if name in resort_names and dark else "white" if dark else "black",
                 markeredgecolor=DARK["bg"] if dark else "white",
                 markeredgewidth=0.8 if dark else 0.65,
                 transform=ccrs.PlateCarree(),
@@ -676,7 +683,7 @@ def fmt_short(dt):
 
 
 def region_title(area):
-    return "Alpen" if area == "alps" else "Benelux & Alpen"
+    return REGION_TITLE_OVERRIDES.get(area, REGION_NAMES.get(area, area))
 
 
 def snow_dark_cmap():
@@ -781,7 +788,8 @@ def dark_relief(ax, tiler):
     if key not in _RELIEF_CACHE:
 
         domain = ax._get_extent_geom(tiler.crs)
-        img, extent, origin = tiler.image_for_domain(domain, ESRI_ZOOM)
+        zoom = min(ESRI_ZOOM, 8) if (key[3]-key[2]) > 6 else ESRI_ZOOM
+        img, extent, origin = tiler.image_for_domain(domain, zoom)
 
         g = np.asarray(img, dtype=float)[..., :3].mean(axis=2) / 255.0
         lo, hi = np.percentile(g, [0.5, 99.8])
@@ -992,7 +1000,7 @@ def dark_header(fig, title, subtitle, date_text):
     # Titel + ondertitel
     x_txt = (x_div + 0.38) / W
     if subtitle:
-        fig.text(
+        title_artist = fig.text(
             x_txt, (yc_in + 0.01) / H, title,
             color=DARK["text"], fontsize=25, fontweight="bold",
             ha="left", va="bottom", zorder=310
@@ -1003,7 +1011,7 @@ def dark_header(fig, title, subtitle, date_text):
             ha="left", va="top", zorder=310
         )
     else:
-        fig.text(
+        title_artist = fig.text(
             x_txt, yc, title,
             color=DARK["text"], fontsize=27, fontweight="bold",
             ha="left", va="center_baseline", zorder=310
@@ -1023,6 +1031,18 @@ def dark_header(fig, title, subtitle, date_text):
     pill_h = 0.58
     pill_x0 = x_right - text_w_in - icon - 0.52
     pill_w = W - 0.22 - pill_x0
+    # Extra regional titles can be long. Keep clear space before the date.
+    available_px = max(1.0, (pill_x0 - x_txt*W - 0.22) * fig.dpi)
+    width_px = title_artist.get_window_extent(renderer).width
+    if width_px > available_px:
+        title_artist.set_fontsize(max(13.0, title_artist.get_fontsize()*available_px/width_px*0.97))
+        if title_artist.get_window_extent(renderer).width > available_px and ' – ' in title:
+            title_artist.set_text(title.replace(' – ', '\n', 1))
+            title_artist.set_va('center')
+            title_artist.set_linespacing(1.05)
+            width_px=title_artist.get_window_extent(renderer).width
+            if width_px > available_px:
+                title_artist.set_fontsize(title_artist.get_fontsize()*available_px/width_px*0.97)
 
     fig.add_artist(FancyBboxPatch(
         (pill_x0, yc_in - pill_h / 2), pill_w, pill_h,
@@ -1043,6 +1063,8 @@ def footer_source_text(filepath, run):
     identify the source without changing model calculations or downloads.
     """
     filename = Path(filepath).name.lower() if filepath is not None else ""
+    if filename.startswith("gfs_"):
+        return f"GFS (NOAA/NCEP) - run {run:%d-%m-%Y %H} UTC"
     if filename.startswith("ecmwf_"):
         return f"ECMWF - run {run:%d-%m-%Y %H} UTC"
     if filename.startswith("icon_ch2_"):

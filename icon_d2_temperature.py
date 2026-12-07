@@ -55,24 +55,11 @@ HATCH_WIDTH = 0.65
 # 2. DWD PRESSURE-LEVEL DATA
 # ============================================================
 
-def pressure_level_url(
-    mod, run: datetime, lead: int, level: int, parameter: str
-):
-    """Construct the DWD ICON-D2 pressure-level GRIB URL."""
-
-    if level not in PRESSURE_LEVELS or parameter not in ("t", "fi"):
-        raise ValueError(
-            f"Unsupported pressure-level field {parameter}/{level}"
-        )
-
-    filename = (
-        "icon-d2_germany_regular-lat-lon_pressure-level_"
-        f"{run:%Y%m%d%H}_{lead:03d}_{level}_{parameter}.grib2.bz2"
-    )
-
-    url = f"{mod.DATA_URL}/{run:%H}/{parameter}/{filename}"
-
-    return url, filename
+def pressure_level_url(mod, run: datetime, lead: int, level: int, parameter: str):
+    from dwd_icon_native import field_url
+    if level not in PRESSURE_LEVELS or parameter not in ('t','fi'):
+        raise ValueError(f'Unsupported pressure-level field {parameter}/{level}')
+    return field_url(run, lead, parameter, level)
 
 
 # ============================================================

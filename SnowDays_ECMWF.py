@@ -496,7 +496,7 @@ def wet_bulb(t_c, rh):
     )
 
 
-def snow_limit(fields):
+def snow_limit(fields, min_limit=0.0):
     """Hoogte (m) waar Tw = SNOW_TW, van boven naar beneden gezocht."""
 
     levels = sorted(PL_LEVELS, key=int, reverse=True)
@@ -529,7 +529,7 @@ def snow_limit(fields):
 
         found |= cross
 
-    return np.clip(limit, 0.0, 6000.0)
+    return np.clip(limit, min_limit, 6000.0)
 
 
 # ============================================================
@@ -1405,7 +1405,7 @@ def iterate_steps(session, run, steps, area, include_ground_temp=True):
     land = np.isfinite(dem)
     dem0 = np.where(land, dem, 0.0)
 
-    print("\n--- ECMWF-velden laden en downscalen ---")
+    print(f"\n--- {MODEL_LABEL}-velden laden en downscalen ---")
 
     prev = None
 
@@ -1416,8 +1416,13 @@ def iterate_steps(session, run, steps, area, include_ground_temp=True):
         )
 
         cur = {
-            "tp": fields.get(("tp", "sfc"), 0.0) * 1000.0,
-            "limit": snow_limit(fields),
+            "tp": (None if fields.get(("tp", "sfc"), 0.0) is None
+                   else fields.get(("tp", "sfc"), 0.0) * 1000.0),
+            "interval_tp_mm": fields.get(("interval_tp_mm", "sfc")),
+            # For the new lowland domain a physical sub-sea-level snowline
+            # must remain possible: clipping to 0 m otherwise forces 50%
+            # snow fraction at sea level even in sufficiently cold air.
+            "limit": snow_limit(fields, -2000.0) if area == "full" else snow_limit(fields),
             "temp": (pixel_temperature(x, y, fields, xf, yf, dem0)
                      if include_ground_temp else None),
         }
@@ -1428,11 +1433,14 @@ def iterate_steps(session, run, steps, area, include_ground_temp=True):
 
         a, b = step - STEP_HOURS, step
 
+        # ECMWF provides run-total metres; GFS may provide exact 6h mm.
+        interval = cur["interval_tp_mm"]
+        if interval is None:
+            if cur["tp"] is None or prev["tp"] is None:
+                raise ValueError(f"{MODEL_LABEL}: cannot derive precipitation +{a}-{b}")
+            interval = cur["tp"] - prev["tp"]
         precip = np.maximum(
-            to_fine(
-                x, y, np.maximum(cur["tp"] - prev["tp"], 0.0), xf, yf
-            ),
-            0.0
+            to_fine(x, y, np.maximum(interval, 0.0), xf, yf), 0.0
         ) * factor
 
         line = to_fine(
@@ -1469,7 +1477,7 @@ def iterate_steps(session, run, steps, area, include_ground_temp=True):
 def main():
 
     print(
-        f"\nECMWF HRES: sneeuwval + regen per dag en nieuwe sneeuw op de "
+        f"\n{MODEL_LABEL}: sneeuwval + regen per dag en nieuwe sneeuw op de "
         f"grond, {N_DAYS} dagen, gedownscaled"
     )
 
@@ -1478,7 +1486,7 @@ def main():
     with requests.Session() as session:
 
         session.headers.update({
-            "User-Agent": "SneeuwhoogteNL-ECMWF-snowdays/1.1"
+            "User-Agent": f"SneeuwhoogteNL-{MODEL_LABEL}-snowdays/1.2"
         })
 
         run = newest_run(session, 24 * (N_DAYS + 2))
@@ -1510,7 +1518,7 @@ def main():
                 )
 
             extent = AREA_LIMITS[area]
-            make_ground = (area == "alps")
+            make_ground = area in globals().get("GROUND_AREAS", ("alps",))
             expected += 2 * len(windows) - 1 + (
                 len(windows) if make_ground else 0
             )

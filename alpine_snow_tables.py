@@ -66,8 +66,8 @@ REGIONS = (
     ("julian", "Julische Alpen", ((13.28,46.10),(14.36,46.12),(14.30,46.72),(13.37,46.75))),
 )
 REGION_POLYGONS = {region_id: polygon for region_id, _name, polygon in REGIONS}
-MODEL_LABELS = {"hybrid": "Hybrid", "icon_d2": "ICON-D2", "ecmwf": "ECMWF"}
-MODEL_MAX_DISPLAY_DAYS = {"hybrid": 3, "icon_d2": 3, "ecmwf": 7}
+MODEL_LABELS = {"hybrid": "Hybrid", "icon_d2": "ICON-D2", "ecmwf": "ECMWF", "gfs": "GFS"}
+MODEL_MAX_DISPLAY_DAYS = {"hybrid": 3, "icon_d2": 3, "ecmwf": 7, "gfs": 7}
 NAME_PATTERN = re.compile(
     r"_(?:alps)_(\d{8})_(\d{2})z_f(\d{3})-(\d{3})", re.I
 )
@@ -214,7 +214,7 @@ def find_matching_dem(shape, xx, yy):
 def _model_from_filename(name: str) -> str | None:
     lower = name.lower()
     for prefix, model in (("hybrid_", "hybrid"), ("ecmwf_", "ecmwf"),
-                          ("icon_d2_", "icon_d2")):
+                          ("icon_d2_", "icon_d2"), ("gfs_", "gfs")):
         if lower.startswith(prefix):
             return model
     return None
@@ -410,6 +410,8 @@ def install_module_capture(namespace):
     raw_label = str(namespace.get('FILE_PREFIX') or namespace.get('MODEL_LABEL') or module).lower()
     if 'hybrid' in raw_label:
         model = 'hybrid'
+    elif 'gfs' in raw_label:
+        model = 'gfs'
     elif 'ecmwf' in raw_label:
         model = 'ecmwf'
     elif 'ch2' in raw_label:
@@ -482,7 +484,7 @@ def install_module_capture(namespace):
                     # Exclude ground-snow and cumulative plots.
                     is_ground = model != 'icon_d2' and p.get('rain', None) is None
                     cumulative_d2 = (model == 'icon_d2' and
-                                     str(p.get('name','')).lower().startswith('0-48'))
+                                     not str(p.get('name','')).lower().startswith('dag'))
                     if not is_ground and not p.get('total', False) and not cumulative_d2:
                         capture_numeric_field(p['data'],p['x'],p['y'],
                             p['area'],p['run'],p['start'],p['end'],model)
@@ -846,7 +848,7 @@ def build_summary(now_utc: datetime | None = None):
         "model_runs": {m: (v[0]["run_utc"] if v else None) for m, v in by_model.items()},
         "models_found": {m: len(v) for m, v in by_model.items()},
         "method": (
-            "Afzonderlijke modellen (Hybrid, ICON-D2 en ECMWF); geen menging. "
+            "Afzonderlijke modellen (Hybrid, ICON-D2, ECMWF en GFS); geen menging. "
             "Ruimtelijke 25e–75e percentielen binnen +/-100 m van de aangegeven hoogte. "
             "Overlappende dag- en cumulatieve kaartintervallen worden niet dubbel geteld. "
             "Dagtotalen zijn benaderingen indien modelkaart-intervallen niet met kalenderdagen "
@@ -952,7 +954,8 @@ HTML_STYLES = r"""
 #alpine-snow-tables .as-model-view {display:none;flex:0 0 100%;width:100%;min-width:0;margin:8px 0 0}
 #alpine-snow-tables #as-choice-hybrid:checked ~ .as-model-hybrid,
 #alpine-snow-tables #as-choice-icon_d2:checked ~ .as-model-icon_d2,
-#alpine-snow-tables #as-choice-ecmwf:checked ~ .as-model-ecmwf {display:block}
+#alpine-snow-tables #as-choice-ecmwf:checked ~ .as-model-ecmwf,
+#alpine-snow-tables #as-choice-gfs:checked ~ .as-model-gfs {display:block}
 #alpine-snow-tables .as-empty {padding:14px 16px;background:#25344b;border:1px solid #485b76;border-radius:10px}
 /* Five independent, native height choices inside each model pane. */
 #alpine-snow-tables .as-height-picker {display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:16px 0 8px}
@@ -984,7 +987,7 @@ def render_table_section(summary):
     choices are *always* visible; missing models explicitly say so.
     """
     names = MODEL_LABELS
-    order = ("hybrid", "icon_d2", "ecmwf")
+    order = ("hybrid", "icon_d2", "ecmwf", "gfs")
     date_list = summary.get("dates") or []
     regions = summary.get("regions") or []
     altitudes = summary.get("altitudes_m") or list(ALTITUDES)
@@ -1032,7 +1035,7 @@ def render_table_section(summary):
                 'kunnen wel gegevens bevatten.</p>'
             )
         else:
-            horizon = 'maximaal 7 kalenderdagen' if model == 'ecmwf' else '48 uur (maximaal 3 kalenderdagen)'
+            horizon = 'maximaal 7 kalenderdagen' if model in ('ecmwf','gfs') else '48 uur (maximaal 3 kalenderdagen)'
             body = (
                 f'<p><strong>{escape(names[model])}</strong> · '
                 f'{len(indices)} kalenderdag(en) · {horizon} · '
@@ -1187,7 +1190,7 @@ JS_HIDE_CH2 = r"""(() => {
 
 
 def publish_site(summary, site=SITE):
-    """Publish snow tables in their own fourth TOP-LEVEL website tab.
+    """Publish snow tables in their own fifth TOP-LEVEL website tab.
 
     The three existing main tabs are for maps only. This function modifies
     the generated index.html, not run_forecast.py or any numerical model.
@@ -1209,8 +1212,8 @@ def publish_site(summary, site=SITE):
         # The runner is patched by enable_alpine_capture.py to use just
         # Hybrid / ECMWF / ICON-D2. Two JavaScript arrays must be extended:
         # one for validating the selected tab and one for toggling panels.
-        existing = "['hybrid','ecmwf','icon_d2']"
-        updated = "['hybrid','ecmwf','icon_d2','tables']"
+        existing = "['hybrid','ecmwf','icon_d2','gfs']"
+        updated = "['hybrid','ecmwf','icon_d2','gfs','tables']"
         instances = page.count(existing)
         if instances != 2:
             raise RuntimeError(
@@ -1416,14 +1419,16 @@ def self_test():
 <button id="tab-hybrid" data-model="hybrid">Hybrid</button>
 <button id="tab-ecmwf" data-model="ecmwf">ECMWF</button>
 <button id="tab-icon_d2" data-model="icon_d2">ICON-D2</button>
+<button id="tab-gfs" data-model="gfs">GFS</button>
 </nav>
 <div id="panel-hybrid" class="model-panel">Hybrid Maps</div>
 <div id="panel-ecmwf" class="model-panel" hidden>ECMWF Maps</div>
 <div id="panel-icon_d2" class="model-panel" hidden>ICON-D2 Maps</div>
+<div id="panel-gfs" class="model-panel" hidden>GFS Maps</div>
 </main><script>
 function selectModel(model) {
-  if (!['hybrid','ecmwf','icon_d2'].includes(model)) model='hybrid';
-  for (const key of ['hybrid','ecmwf','icon_d2']) {
+  if (!['hybrid','ecmwf','icon_d2','gfs'].includes(model)) model='hybrid';
+  for (const key of ['hybrid','ecmwf','icon_d2','gfs']) {
     document.getElementById('panel-'+key).hidden = key !== model;
     document.getElementById('tab-'+key).setAttribute('aria-selected',String(key===model));
   }

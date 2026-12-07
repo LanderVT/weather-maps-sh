@@ -130,7 +130,7 @@ def main() -> None:
 
     from snow_dark_adapter import install_snowdays
 
-    set_style_terrain = install_snowdays(mod, webcam=False)
+    set_style_terrain = install_snowdays(mod)
     original_load_dem = mod.load_dem
 
     def load_dem_for_style(*args, **kwargs):

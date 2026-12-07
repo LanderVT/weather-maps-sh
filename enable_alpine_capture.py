@@ -62,59 +62,18 @@ def disable_hybrid_ch2_input() -> None:
     print('Hybrid: ICON-CH2 input excluded, shared plotting library retained and captured', flush=True)
 
 
-def disable_standalone_ch2_and_tab() -> None:
-    """Edit known run_forecast.py control flow; fail if it drifts."""
-    path = ROOT / 'run_forecast.py'
-    if not path.exists():
-        raise SystemExit('Missing run_forecast.py')
-    source = path.read_text(encoding='utf-8')
-    if 'SNOW_TABLES_SKIP_CH2_V3' in source:
-        print('run_forecast.py already prepared')
-        return
-
-    # The exact model tuple is used by collect_models(), make_site(), status
-    # and the HTML tabs. Removing the key avoids all dead CH2 panels.
-    old_tuple = 'MODELS = ("hybrid", "ecmwf", "icon_d2", "icon_ch2")'
-    new_tuple = 'MODELS = ("hybrid", "ecmwf", "icon_d2")'
-    if source.count(old_tuple) != 1:
-        raise SystemExit('ERROR: run_forecast.MODELS changed; cannot disable CH2 safely')
-    source = source.replace(old_tuple, new_tuple, 1)
-
-    # Remove the CH2 subprocess launch from the model loop. No stub is needed.
-    source, n = re.subn(r',\s*\("icon_ch2",\s*"run_icon_ch2\.py"\)', '', source)
-    if n != 1:
-        raise SystemExit('ERROR: run_forecast ICON-CH2 subprocess command not found')
-
-    # Remove CH2 button from generated HTML and JS tab selector to prevent
-    # JS errors (missing panel/tab), and leave the three working tabs intact.
-    source, n = re.subn(r'^<button[^\n]*id="tab-icon_ch2"[^\n]*>\n', '', source, flags=re.M)
-    if n != 1:
-        raise SystemExit('ERROR: run_forecast ICON-CH2 website button not found')
-    old_js = "['hybrid','ecmwf','icon_d2','icon_ch2']"
-    if source.count(old_js) != 2:
-        raise SystemExit('ERROR: run_forecast JS tab model list changed')
-    source = source.replace(old_js, "['hybrid','ecmwf','icon_d2']")
-
-    # Clean up source checks, optional output folder, header, and metadata.
-    source = source.replace('    "run_icon_ch2.py",\n', '')
-    source = source.replace(', ROOT / "run_icon_ch2.py"', '')
-    source = source.replace(', MAPS / "icon_ch2"', '')
-    source = re.sub(r'^[ \t]*"ICON_CH2_OUTPUT_DIR": str\(MAPS / "icon_ch2"\),\n', '', source, flags=re.M)
-    source = source.replace(', "icon_ch2": "ICON-CH2 Model"', '')
-    source = source.replace('<title>Sneeuwhoogte · Hybrid, ECMWF, ICON-D2 & ICON-CH2</title>',
-                            '<title>Sneeuwhoogte · Hybrid, ECMWF & ICON-D2</title>')
-    source = source.replace('Hybride voorspelling, ECMWF, ICON-D2 en ICON-CH2 als afzonderlijke modellen',
-                            'Hybride voorspelling, ECMWF en ICON-D2 als afzonderlijke modellen')
-    # Old CH2-specific panel-intro elif branch stays unreachable and harmless.
-    source = '# SNOW_TABLES_SKIP_CH2_V3\n' + source
-    _compile_write(path, source)
-    print('Forecast runner: ICON-CH2 disabled (downloads, status, map tabs, JS)', flush=True)
+def disable_standalone_ch2_and_tab():
+    """The v2 runner already excludes standalone CH2 and includes GFS."""
+    source=(ROOT/'run_forecast.py').read_text(encoding='utf-8')
+    if 'MODELS = ("hybrid", "ecmwf", "icon_d2", "gfs")' not in source:
+        raise SystemExit('ERROR: use the updated run_forecast.py with GFS')
+    print('Forecast runner: GFS active; standalone ICON-CH2 disabled',flush=True)
 
 
 def eligible(path: Path) -> bool:
     name = path.name.lower()
     if name in ('alpine_snow_tables.py','enable_alpine_capture.py',
-                'run_forecast.py','sitecustomize.py') or 'ch2' in name:
+                'run_forecast.py','sitecustomize.py','snowdays_gfs.py') or 'ch2' in name:
         return False
     return (name.startswith('snow') or name.startswith('run_')) and any(
         word in name for word in ('snow','hybrid','ecmwf','icon','d2')
@@ -147,7 +106,7 @@ def instrument_final_module_wrappers():
     dark/slate adapters. The adapter may replace plot_snowfall/load_dem,
     so inject a final hook just before mod.main(), after the replacements.
     """
-    for name in ('run_icon_d2.py', 'run_ecmwf.py'):
+    for name in ('run_icon_d2.py',):
         path = ROOT / name
         if not path.exists():
             print(f'::warning::Wrapper {name} missing; module source hook only')
@@ -327,7 +286,7 @@ def install_direct_numeric_captures() -> None:
         ind = hit.group('indent')
         block = (
             f'{ind}{d_marker}\n'
-            f'{ind}if area == "alps" and not str(name).startswith("0-48"):\n'
+            f'{ind}if area == "alps" and str(name).startswith("dag"):\n'
             f'{ind}    try:\n'
             f'{ind}        from enable_alpine_capture import capture_icon_d2_region\n'
             f'{ind}        _as_ok = capture_icon_d2_region(\n'

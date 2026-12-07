@@ -9,7 +9,6 @@ densities, snowpack equations, or forecast data are altered.
 from __future__ import annotations
 
 from datetime import timedelta
-import json
 import os
 from pathlib import Path
 
@@ -18,6 +17,7 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import BoundaryNorm, ListedColormap, LinearSegmentedColormap
 
 import map_style_reference as style
+from weather_regions import REGION_EXTENTS
 
 # Exact dezelfde neutrale tint voor sneeuwgrens en vorstgrens.
 ICON_D2_MASK_GRAY = "#c8cdd3"
@@ -53,6 +53,9 @@ def configure(mod, *, theme: str | None = None) -> None:
     if choice not in style.THEMES:
         raise ValueError("SNOW_MAP_THEME must be graphite, slate, night, or ice")
     style.apply_theme(choice)
+    model_prefix = getattr(mod, "FILE_PREFIX", "icon_d2")
+    style.REGION_TITLE_OVERRIDES = ({"full": "West-Europa"} if model_prefix == "icon_d2" else {})
+    style.BENELUX_LABEL_CAP = 18 if model_prefix in ("ecmwf", "gfs") else 8
     style.USE_ESRI_RELIEF = bool(mod.USE_ESRI_RELIEF)
     style.ESRI_ZOOM = mod.ESRI_ZOOM
     style.DPI = mod.DPI
@@ -64,10 +67,20 @@ def configure(mod, *, theme: str | None = None) -> None:
     style.SNOW_LEVELS = np.asarray(mod.SNOW_LEVELS)
     style.SNOW_COLORS = list(mod.SNOW_COLORS)
     style.SNOW_MIN_CM = float(mod.SNOW_MIN_CM)
-    style.CITIES = mod.CITIES
-    style.PRIORITY_CITIES = mod.PRIORITY_CITIES
-    style.MAX_CITY_LABELS = mod.MAX_CITY_LABELS
-    style.MIN_CITY_DISTANCE_PX = mod.MIN_CITY_DISTANCE_PX
+    style.CITIES = list(mod.CITIES)
+    style.PRIORITY_CITIES = dict(mod.PRIORITY_CITIES)
+    style.MAX_CITY_LABELS = dict(mod.MAX_CITY_LABELS)
+    style.MIN_CITY_DISTANCE_PX = dict(mod.MIN_CITY_DISTANCE_PX)
+    # Extra map areas inherit the Alpine label collision rules.
+    for area in ('alps_west', 'alps_east'):
+        style.PRIORITY_CITIES[area] = list(style.PRIORITY_CITIES.get('alps', []))
+        style.MAX_CITY_LABELS[area] = 36
+        style.MIN_CITY_DISTANCE_PX[area] = style.MIN_CITY_DISTANCE_PX.get('alps', 16)
+        style.CITY_FONT[area] = 8.0
+        style.CITY_FONT_DARK[area] = 10.5
+        style.GRID_COLS[area] = 5
+        style.GRID_ROWS[area] = 4
+        style.GRID_CELL_CAP[area] = 4
     print(f"KAARTSTIJL: dark/{choice}; {style.DPI} DPI; berekeningen ongewijzigd", flush=True)
 
 
@@ -98,22 +111,11 @@ def _plot_rgba(ax, proj, rgba, x, y):
     )
 
 
-def _store_webcam_georef(fig, ax, outfile, extent):
-    """Georeference the actual uncropped, full-bleed dark map for clickable webcams."""
-    # Unlike the old maps the dark PNG has no bbox_inches='tight' cropping.
-    left, bottom, width, height = ax.get_position().bounds
-    west, east, south, north = map(float, extent)
-    meta = {
-        "plot_box_pct": [round(100*left, 6), round(100*(1-bottom-height), 6),
-                         round(100*width, 6), round(100*height, 6)],
-        "extent_lonlat": [west, east, south, north],
-    }
-    Path(str(outfile) + ".geo.json").write_text(json.dumps(meta), encoding="utf-8")
-    print(f"WEB-CAM GEO: dark-map position saved for {outfile.name}", flush=True)
+
 
 
 def render_snowdays(lib, data, x, y, extent, area, run, start, end,
-                    rain=None, total=False, *, webcam=False, terrain=None):
+                    rain=None, total=False, *, terrain=None):
     """Replacement for *plot_snowfall* only, matching original filenames."""
     fig, ax, proj = style.dark_axes(extent)
     rgba = _rgba_snow(data, x, y, terrain)
@@ -148,11 +150,9 @@ def render_snowdays(lib, data, x, y, extent, area, run, start, end,
         [str(t) for t in style.SNOW_LEVELS[:-1]] + [f"{style.SNOW_LEVELS[-1]}+"],
         outfile, extent, area, run,
     )
-    if webcam:
-        _store_webcam_georef(fig, ax, outfile, extent)
 
 
-def install_snowdays(mod, *, webcam=False):
+def install_snowdays(mod, *, render_areas=None, extra_dpi=None):
     """Only replace map generation; all other module functions are untouched."""
     configure(mod)
     terrain_state = {"x": None, "y": None, "dem": None}
@@ -162,12 +162,37 @@ def install_snowdays(mod, *, webcam=False):
         terrain_for_display(x, y, dem)
 
     def plot(data, x, y, extent, area, run, start, end, rain=None, total=False):
-        return render_snowdays(
-            mod, data, x, y, extent, area, run, start, end, rain, total,
-            webcam=webcam,
-            terrain=terrain_state["dem"] if terrain_state["dem"] is not None
-                    and np.shape(terrain_state["dem"]) == np.shape(data) else None,
-        )
+        dem = terrain_state['dem']
+        if dem is not None and np.shape(dem) != np.shape(data):
+            dem = None
+        def draw(field, xx, yy, bounds, region, rainfall, relief):
+            old_dpi = style.DPI if extra_dpi is not None else None
+            try:
+                if extra_dpi is not None and region != 'alps':
+                    style.DPI = extra_dpi
+                render_snowdays(mod, field, xx, yy, bounds, region, run, start, end,
+                                rainfall, total, terrain=relief)
+            finally:
+                if old_dpi is not None:
+                    style.DPI = old_dpi
+        if render_areas is None or area in render_areas:
+            draw(data, x, y, extent, area, rain, dem)
+        if area != 'alps' or render_areas is None:
+            return
+        for zoom in ('alps_west', 'alps_east'):
+            if zoom not in render_areas:
+                continue
+            w,e,s,n = REGION_EXTENTS[zoom]
+            ix = np.flatnonzero((x >= w-0.02) & (x <= e+0.02))
+            iy = np.flatnonzero((y >= s-0.02) & (y <= n+0.02))
+            if ix.size < 2 or iy.size < 2:
+                raise ValueError(f'No grid coverage for {zoom}')
+            sel = np.ix_(iy,ix)
+            zoom_dem = dem[sel] if dem is not None else None
+            # Draw the cropped source field, not a scaled PNG. The shared
+            # full-Alps DEM remains available to the backdrop renderer.
+            rain_crop = rain[sel] if isinstance(rain, np.ndarray) and rain.shape == data.shape else rain
+            draw(data[sel], x[ix], y[iy], REGION_EXTENTS[zoom], zoom, rain_crop, zoom_dem)
 
     mod.plot_snowfall = plot
     return set_terrain

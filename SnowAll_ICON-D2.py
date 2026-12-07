@@ -19,9 +19,8 @@ Python-pakketten: pip install numpy matplotlib xarray cfgrib eccodes requests ca
 Gebruik: python ICON_D2_All_Maps.py
 """
 
-import bz2
+import dwd_icon_native as dwd
 import re
-import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -35,7 +34,6 @@ from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 from matplotlib.transforms import Bbox
 import numpy as np
 import requests
-import xarray as xr
 from scipy.interpolate import RectBivariateSpline, RegularGridInterpolator
 from scipy.ndimage import binary_erosion
 
@@ -55,7 +53,7 @@ OUTPUT_DIR = DOCUMENTS_DIR / "outputmaps"
 TILE_CACHE_DIR = DATA_DIR / "esri_tiles"
 LOGO_PATH = HOME / "logo-sneeuwhoogte.png"
 
-DATA_URL = "https://opendata.dwd.de/weather/nwp/icon-d2/grib"
+DATA_URL = dwd.BASE
 RUN_HOURS = tuple(range(0, 24, 3))
 FORECAST_HOURS = range(0, 49, 6)
 
@@ -237,311 +235,42 @@ class EsriWorldShadedRelief(cimgt.GoogleTiles):
 
 
 def dwd_url(run, lead, parameter):
-
-    name = (
-        "icon-d2_germany_regular-lat-lon_single-level_"
-        f"{run:%Y%m%d%H}_{lead:03d}_2d_{parameter}.grib2.bz2"
-    )
-
-    return f"{DATA_URL}/{run:%H}/{parameter}/{name}", name
+    return dwd.field_url(run, lead, parameter)
 
 
 def remote_exists(session, url):
-
-    try:
-        r = session.head(url, timeout=12, allow_redirects=True)
-
-        if r.status_code == 200:
-            return True
-
-        if r.status_code in (403, 405):
-            with session.get(url, timeout=20, stream=True) as rr:
-                return rr.status_code == 200
-
-    except requests.RequestException:
-        pass
-
-    return False
+    return dwd.exists(session, url)
 
 
 def newest_common_run(session):
-    """Kies een run met +48 voor vorstgrens, sneeuwgrens en sneeuwval."""
-
-    now = datetime.now(timezone.utc)
-
-    required = [
-        ("hzerocl", 0), ("hzerocl", 48),
-        ("snowlmt", 0), ("snowlmt", 48),
-        ("snow_gsp", 0), ("snow_gsp", 24), ("snow_gsp", 48),
-    ]
-
-    for back in range(4):
-
-        d = (now - timedelta(days=back)).date()
-
-        for h in sorted(RUN_HOURS, reverse=True):
-
-            run = datetime(
-                d.year, d.month, d.day, h,
-                tzinfo=timezone.utc
-            )
-
-            if run > now:
-                continue
-
-            if all(
-                remote_exists(session, dwd_url(run, step, par)[0])
-                for par, step in required
-            ):
-
-                print(
-                    f"Gemeenschappelijke ICON-D2-run: "
-                    f"{run:%Y-%m-%d %H:%M} UTC"
-                )
-
-                return run
-
-    raise RuntimeError(
-        "Geen run gevonden met +48 uur voor alle drie producten."
-    )
+    import os
+    # Accumulated SNOW_GSP is required at all endpoints; SNOW_CON remains optional.
+    req = [(p, h) for p in ('hzerocl','snowlmt') for h in (48,0)]
+    req += [('snow_gsp', h) for h in (48,24,0)]
+    return dwd.newest_run(session, req, float(os.getenv('ICON_D2_MAX_RUN_AGE_H','24')))
 
 
-def download_archive(
-    session, url, name, parameter=None, run=None, lead=None
-):
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    out = DATA_DIR / name
-
-    if out.is_file() and out.stat().st_size > 1000:
-        print("In cache:", name)
-        return out
-
-    # De oude SnowFresh-cache kan direct opnieuw gebruikt worden.
-    if parameter in ("snow_gsp", "snow_con") and run is not None:
-
-        legacy = DATA_DIR / (
-            f"ICOND2_{parameter}_{run:%Y%m%d}_{lead:03d}_{run:%H}.bz2"
-        )
-
-        if legacy.is_file() and legacy.stat().st_size > 1000:
-            print("In oude SnowFresh-cache:", legacy.name)
-            return legacy
-
-    print("Downloading:", name)
-    partial = out.with_suffix(out.suffix + ".part")
-
-    try:
-
-        with session.get(
-            url, stream=True, timeout=(15, 120)
-        ) as r:
-
-            r.raise_for_status()
-
-            with partial.open("wb") as f:
-
-                for chunk in r.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        f.write(chunk)
-
-        if partial.stat().st_size < 1000:
-            raise RuntimeError(f"Leeg bestand: {name}")
-
-        partial.replace(out)
-
-    finally:
-        partial.unlink(missing_ok=True)
-
-    return out
+def download_archive(session, url, name, parameter=None, run=None, lead=None):
+    return dwd.download(session, DATA_DIR, url, name)
 
 
 def read_grib(archive, target_names, lead=None):
-    """Lees 2D veld en selecteer de juiste forecaststap (indien aanwezig)."""
-
-    extracted = archive.with_suffix("")
-
-    try:
-
-        with bz2.open(archive, "rb") as src:
-            with extracted.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
-
-        with xr.open_dataset(
-            extracted,
-            engine="cfgrib",
-            backend_kwargs={"indexpath": ""}
-        ) as ds:
-
-            names = {name.lower() for name in target_names}
-
-            vars_found = [
-                k for k in ds.data_vars
-                if k.lower() in names
-            ]
-
-            if not vars_found:
-                raise KeyError(
-                    f"{target_names} niet gevonden; "
-                    f"beschikbaar: {list(ds.data_vars)}"
-                )
-
-            f = ds[vars_found[0]]
-
-            if "step" in f.dims:
-
-                step_vals = np.asarray(f["step"].values)
-
-                if np.issubdtype(
-                    step_vals.dtype, np.timedelta64
-                ):
-                    hrs = (
-                        step_vals.astype("timedelta64[s]").astype(float)
-                        / 3600.0
-                    )
-                else:
-                    hrs = step_vals.astype(float)
-
-                matches = (
-                    np.where(
-                        np.isclose(
-                            np.atleast_1d(hrs),
-                            lead,
-                            atol=0.01
-                        )
-                    )[0]
-                    if lead is not None else []
-                )
-
-                if len(matches):
-                    index = int(matches[-1])
-
-                elif f.sizes["step"] == 1:
-                    index = 0
-
-                elif lead is None:
-                    index = -1
-
-                else:
-                    raise ValueError(
-                        f"Forecasttijd +{lead} ontbreekt: {hrs}"
-                    )
-
-                f = f.isel(step=index, drop=True)
-
-            for dim in tuple(f.dims):
-
-                if dim not in ("latitude", "longitude"):
-                    f = f.isel({dim: -1}, drop=True)
-
-            f = f.transpose("latitude", "longitude")
-
-            x = np.asarray(f.longitude.values, dtype=float)
-            y = np.asarray(f.latitude.values, dtype=float)
-            z = np.asarray(f.values, dtype=float)
-            unit = str(f.attrs.get("units", ""))
-
-        if x.ndim != 1 or y.ndim != 1 or z.ndim != 2:
-            raise ValueError(
-                "Dit script verwacht de regular-lat-lon "
-                "ICON-D2-bestanden met 1D lon/lat"
-            )
-
-        ix, iy = np.argsort(x), np.argsort(y)
-        x, y, z = x[ix], y[iy], z[np.ix_(iy, ix)]
-
-        z[~np.isfinite(z)] = np.nan
-
-        return x, y, z, unit
-
-    finally:
-        extracted.unlink(missing_ok=True)
+    # Legacy public helper used by the temperature add-on; coordinates loaded
+    # with the same model run by load_hsurf/load_field.
+    match = re.search(r'icon-d2-native_(\d{10})_', Path(archive).name)
+    if not match:
+        raise ValueError(f'Expected v1 filename: {archive}')
+    run = datetime.strptime(match.group(1), '%Y%m%d%H').replace(tzinfo=timezone.utc)
+    with requests.Session() as session:
+        return dwd.read_path(session, DATA_DIR, run, archive)
 
 
 def load_field(session, run, lead, parameter, optional=False):
-
-    url, name = dwd_url(run, lead, parameter)
-
-    legacy = DATA_DIR / (
-        f"ICOND2_{parameter}_{run:%Y%m%d}_{lead:03d}_{run:%H}.bz2"
-    )
-
-    cached = (DATA_DIR / name).is_file() or legacy.is_file()
-
-    if optional and not cached and not remote_exists(session, url):
-
-        print(
-            f"WAARSCHUWING: {parameter} +{lead:03d} ontbreekt."
-        )
-
-        return None
-
-    archive = download_archive(
-        session, url, name, parameter, run, lead
-    )
-
-    aliases = {
-        "hzerocl": ["hzerocl"],
-        "snowlmt": ["snowlmt"],
-        "snow_gsp": ["snow_gsp", "lsfwe"],
-        "snow_con": ["snow_con", "csfwe"],
-    }
-
-    return read_grib(
-        archive, aliases[parameter], lead
-    )
+    return dwd.load(session, DATA_DIR, run, lead, parameter, optional=optional)
 
 
 def load_hsurf(session, run):
-
-    pattern = (
-        r'icon-d2_germany_regular-lat-lon_time-invariant_'
-        r'[^"<> ]+\.grib2\.bz2'
-    )
-
-    hours = [run.hour] + [
-        h for h in (0, 6, 12, 18)
-        if h != run.hour
-    ]
-
-    for h in hours:
-
-        listing = f"{DATA_URL}/{h:02d}/hsurf/"
-
-        try:
-
-            r = session.get(listing, timeout=25)
-
-            if r.status_code != 200:
-                continue
-
-            matches = sorted(
-                set(re.findall(pattern, r.text))
-            )
-
-            if not matches:
-                continue
-
-            archive = download_archive(
-                session,
-                listing + matches[-1],
-                matches[-1]
-            )
-
-            return read_grib(archive, ["hsurf", "orog"])
-
-        except (
-            requests.RequestException,
-            OSError,
-            ValueError,
-            KeyError
-        ) as exc:
-
-            print(f"HSURF {h:02d} UTC: {exc}")
-
-    raise RuntimeError(
-        "HSURF niet gevonden in de officiële DWD-mappen."
-    )
+    return dwd.load(session, DATA_DIR, run, 0, 'HSURF')
 
 
 def assert_same_grid(ref, other, label):
@@ -1728,7 +1457,7 @@ def main():
             if x is None:
 
                 x, y = value[0], value[1]
-                valid_domain = np.isfinite(value[2])
+                valid_domain = np.ones(value[2].shape, dtype=bool)
 
             else:
 
@@ -1736,9 +1465,7 @@ def main():
                     (x, y), value, "HZEROCL"
                 )
 
-                valid_domain &= np.isfinite(
-                    value[2]
-                )
+
 
             frost[step] = np.where(
                 (value[2] >= -100)
@@ -1747,9 +1474,7 @@ def main():
                 np.nan
             )
 
-            valid_domain &= np.isfinite(
-                frost[step]
-            )
+
 
         print("\n--- Sneeuwgrens laden ---")
 
@@ -1782,6 +1507,7 @@ def main():
                 (x, y), hfield, "HSURF"
             )
 
+            valid_domain = np.isfinite(hfield[2])
             terrain = np.where(
                 (hfield[2] >= -500)
                 & (hfield[2] <= 9000),
@@ -1796,7 +1522,7 @@ def main():
                 f"({exc}); geen arcering."
             )
 
-            terrain = None
+            raise RuntimeError("HSURF is required to identify the native grid domain") from exc
 
         snow_start = current_lead(run)
         windows = local_day_windows(run, snow_start)

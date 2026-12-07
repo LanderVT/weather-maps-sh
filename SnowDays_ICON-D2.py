@@ -3,7 +3,7 @@ ICON-D2 (DWD) | Sneeuwval, regen en nieuwe sneeuw op de grond per dag
 voor de Alpen, gedownscaled naar ~400 m
 
 Zelfde aanpak als SnowDays_ICON-CH2.py, maar met ICON-D2 (~2,2 km,
-regelmatig 0.02-gradenrooster van DWD) als invoer, tot +48 uur:
+native driehoeksrooster van DWD, herroosterd naar 0.02 graden) als invoer, tot +48 uur:
 
 1. Neerslag (TOT_PREC) per STEP_HOURS, bilineair naar het DEM-rooster.
 2. Neerslag-hoogtegradient t.o.v. glad terrein (massabehoudend).
@@ -26,7 +26,7 @@ Python-pakketten: pip install numpy matplotlib eccodes requests cartopy scipy
 Gebruik: python SnowDays_ICON-D2.py
 """
 
-import bz2
+import dwd_icon_native as dwd
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -62,7 +62,7 @@ TILE_CACHE_DIR = DATA_DIR / "esri_tiles"
 DEM_CACHE_DIR = DATA_DIR / "dem_tiles"
 LOGO_PATH = HOME / "logo-sneeuwhoogte.png"
 
-DATA_URL = "https://opendata.dwd.de/weather/nwp/icon-d2/grib"
+DATA_URL = dwd.BASE
 DEM_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium"
 
 MODEL_LABEL = "ICON-D2"
@@ -280,157 +280,35 @@ class EsriWorldShadedRelief(cimgt.GoogleTiles):
 
 
 def dwd_url(run, lead, parameter):
-
-    name = (
-        "icon-d2_germany_regular-lat-lon_single-level_"
-        f"{run:%Y%m%d%H}_{lead:03d}_2d_{parameter}.grib2.bz2"
-    )
-
-    return f"{DATA_URL}/{run:%H}/{parameter}/{name}", name
+    return dwd.field_url(run, lead, parameter)
 
 
 def remote_exists(session, url, retries=4):
-    """True bij 200, False bij 4xx (run nog niet klaar). Time-outs en
-    serverfouten worden opnieuw geprobeerd; blijft het misgaan, dan stopt
-    het script, zodat nooit stil een oudere run wordt gekozen."""
-
-    for attempt in range(retries):
-
-        try:
-            r = session.head(url, timeout=12, allow_redirects=True)
-
-            if r.status_code == 200:
-                return True
-
-            if 400 <= r.status_code < 500:
-                return False
-
-            problem = f"HTTP {r.status_code}"
-
-        except requests.RequestException as exc:
-            problem = type(exc).__name__
-
-        wait = 5 * 2 ** attempt
-        print(f"Controle mislukt ({problem}), opnieuw over {wait} s: {url}")
-        time.sleep(wait)
-
-    raise RuntimeError(
-        f"Kan niet controleren of deze run bestaat ({problem}); "
-        f"gestopt om geen oudere run te gebruiken: {url}"
-    )
+    return dwd.exists(session, url)
 
 
 def newest_run(session):
-    """Nieuwste run met +MAX_LEAD voor neerslag, sneeuwgrens, T en RV."""
-
-    now = datetime.now(timezone.utc)
-
-    for back in range(2):
-
-        d = (now - timedelta(days=back)).date()
-
-        for h in sorted(RUN_HOURS, reverse=True):
-
-            run = datetime(
-                d.year, d.month, d.day, h,
-                tzinfo=timezone.utc
-            )
-
-            if run > now:
-                continue
-
-            if all(
-                remote_exists(session, dwd_url(run, MAX_LEAD, par)[0])
-                for par in ("tot_prec", "snowlmt", "t_2m", "relhum_2m")
-            ):
-
-                print(f"{MODEL_LABEL}-run: {run:%Y-%m-%d %H:%M} UTC")
-
-                return run
-
-    raise RuntimeError(f"Geen {MODEL_LABEL}-run gevonden met +{MAX_LEAD} uur.")
+    req = [(par, h) for par in ('tot_prec','snowlmt','t_2m','relhum_2m') for h in (MAX_LEAD,0)]
+    return dwd.newest_run(session, req, MAX_RUN_AGE_H)
 
 
 def download_archive(session, url, name):
-    """Download en pak het .bz2-bestand uit; geeft het GRIB-pad terug."""
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    out = DATA_DIR / name.removesuffix(".bz2")
-
-    # Velden die overal 0 zijn (bv. TOT_PREC op +0) zijn maar een paar
-    # honderd bytes; controleer daarom de GRIB-header i.p.v. de grootte.
-    if out.is_file() and out.read_bytes()[:4] == b"GRIB":
-        print("In cache:", out.name)
-        return out
-
-    print("Downloading:", name)
-    partial = out.with_suffix(out.suffix + ".part")
-
-    try:
-
-        r = session.get(url, timeout=(15, 120))
-        r.raise_for_status()
-
-        partial.write_bytes(bz2.decompress(r.content))
-
-        with partial.open("rb") as f:
-            if f.read(4) != b"GRIB":
-                raise RuntimeError(f"Geen GRIB-bestand: {name}")
-
-        partial.replace(out)
-
-    finally:
-        partial.unlink(missing_ok=True)
-
-    return out
+    return dwd.download(session, DATA_DIR, url, name)
 
 
 def read_field(path, box):
-    """Lees het (enige) veld als 2D, zuid-naar-noord, bijgesneden tot box."""
-
-    w, e, s, n = box
-
-    with path.open("rb") as f:
-
-        gid = eccodes.codes_grib_new_from_file(f)
-
-        try:
-
-            ni = eccodes.codes_get(gid, "Ni")
-            nj = eccodes.codes_get(gid, "Nj")
-            lon0 = eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees")
-            lat0 = eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees")
-            dx = eccodes.codes_get(gid, "iDirectionIncrementInDegrees")
-            dy = eccodes.codes_get(gid, "jDirectionIncrementInDegrees")
-            north_up = eccodes.codes_get(gid, "jScansPositively") == 0
-
-            z = eccodes.codes_get_values(gid).astype(float)
-
-            if eccodes.codes_get(gid, "bitmapPresent"):
-                z[z == eccodes.codes_get(gid, "missingValue")] = np.nan
-
-        finally:
-            eccodes.codes_release(gid)
-
-    # DWD gebruikt 0-360 graden; het rooster loopt over 0 heen.
-    lon = np.round(((lon0 + dx * np.arange(ni)) + 180) % 360 - 180, 4)
-    lat = np.round(lat0 + (-dy if north_up else dy) * np.arange(nj), 4)
-    z = z.reshape(nj, ni)
-
-    if north_up:
-        lat, z = lat[::-1], z[::-1]
-
-    cx = (lon >= w) & (lon <= e)
-    cy = (lat >= s) & (lat <= n)
-
-    return lon[cx], lat[cy], z[np.ix_(cy, cx)]
+    match = re.search(r'icon-d2-native_(\d{10})_', Path(path).name)
+    if not match:
+        raise ValueError(f'Expected v1 filename: {path}')
+    run = datetime.strptime(match.group(1), '%Y%m%d%H').replace(tzinfo=timezone.utc)
+    with requests.Session() as session:
+        x,y,z,_ = dwd.read_path(session, DATA_DIR, run, path, box)
+    return x,y,z
 
 
 def load_field(session, run, lead, parameter, box):
-
-    url, name = dwd_url(run, lead, parameter)
-
-    return read_field(download_archive(session, url, name), box)
+    x,y,z,_ = dwd.load(session, DATA_DIR, run, lead, parameter, box=box)
+    return x,y,z
 
 
 def wet_bulb(t_c, rh):
@@ -447,41 +325,8 @@ def wet_bulb(t_c, rh):
 
 
 def load_hsurf(session, run, box):
-    """Modelterreinhoogte uit de time-invariant-map van de DWD."""
-
-    pattern = (
-        r'icon-d2_germany_regular-lat-lon_time-invariant_'
-        r'[^"<> ]+_hsurf\.grib2\.bz2'
-    )
-
-    hours = [run.hour] + [h for h in (0, 6, 12, 18) if h != run.hour]
-
-    for h in hours:
-
-        listing = f"{DATA_URL}/{h:02d}/hsurf/"
-
-        try:
-
-            r = session.get(listing, timeout=25)
-
-            if r.status_code != 200:
-                continue
-
-            matches = sorted(set(re.findall(pattern, r.text)))
-
-            if matches:
-                return read_field(
-                    download_archive(
-                        session, listing + matches[-1], matches[-1]
-                    ),
-                    box
-                )
-
-        except requests.RequestException as exc:
-
-            print(f"HSURF {h:02d} UTC: {exc}")
-
-    raise RuntimeError("HSURF niet gevonden in de officiële DWD-mappen.")
+    x,y,z,_ = dwd.load(session, DATA_DIR, run, 0, 'HSURF', box=box)
+    return x,y,z
 
 
 class GridInterp:
