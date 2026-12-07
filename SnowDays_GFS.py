@@ -146,6 +146,8 @@ def download_step(session, folder, run, lead):
     path=folder/f'gfs_subset_{run:%Y%m%d%H}_{lead:03d}.grib2'
     from dwd_icon_native import valid_grib
     if valid_grib(path):
+        os.utime(path,None)
+        print(f"DATA CACHE HIT: {path.name}",flush=True)
         return path
     part=path.with_suffix('.part')
     # AWS byte-range messages are the default on cloud runners. If that

@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from weather_cache import map_files, map_suffix
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "SnowAll_ICON-D2.py"
@@ -27,17 +28,18 @@ def rename_snow_maps(folder: Path, run: datetime, start: int,
                      areas: tuple[str, ...], windows: list[tuple[int, int]]) -> None:
     """Mark daily and cumulative snowfall explicitly for website grouping."""
     stamp = run.strftime("%Y%m%d_%H")
+    ext = map_suffix()
     for area in areas:
         old_prefix = f"icon_d2_verse_sneeuw_{area}_{stamp}z_"
         conversions = {
-            f"dag{i:02d}": f"icon_d2_sneeuwval_{area}_{stamp}z_f{a:03d}-{b:03d}.png"
+            f"dag{i:02d}": f"icon_d2_sneeuwval_{area}_{stamp}z_f{a:03d}-{b:03d}{ext}"
             for i, (a, b) in enumerate(windows, 1)
         }
         conversions["cumulatief"] = (
-            f"icon_d2_sneeuwval_cumulatief_{area}_{stamp}z_f{start:03d}-048.png"
+            f"icon_d2_sneeuwval_cumulatief_{area}_{stamp}z_f{start:03d}-048{ext}"
         )
         for suffix, target in conversions.items():
-            original = folder / f"{old_prefix}{suffix}.png"
+            original = folder / f"{old_prefix}{suffix}{ext}"
             if original.is_file():
                 dest = folder / target
                 if dest.exists():
@@ -64,7 +66,7 @@ def main() -> None:
 
     out = Path(os.environ["ICON_D2_OUTPUT_DIR"])
     out.mkdir(parents=True, exist_ok=True)
-    if list(out.glob("*.png")):
+    if map_files(out):
         raise RuntimeError("ICON-D2 output folder is not empty at start")
 
     mod.OUTPUT_DIR = out
@@ -148,7 +150,8 @@ def main() -> None:
             print(f"ICON-D2 temperature: {temperature_count} new maps", flush=True)
         except Exception as exc:
             # Keep the existing snow/snowline/freezing-line maps.
-            for filename in out.glob("icon_d2_temperatuur_*.png"):
+            for filename in map_files(out):
+                if not filename.name.startswith("icon_d2_temperatuur_"): continue
                 filename.unlink(missing_ok=True)
             temperature_count = 0
             print(
@@ -156,7 +159,7 @@ def main() -> None:
                 "All existing ICON-D2 maps remain available.", flush=True
             )
 
-    found = sorted(out.glob("*.png"))
+    found = map_files(out)
     count_per_area = 2 * len(mod.FORECAST_HOURS) + len(windows) + 1
     expected = len(areas) * count_per_area + temperature_count
     if len(found) != expected:

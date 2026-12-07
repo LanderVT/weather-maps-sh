@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 from weather_regions import REGION_NAMES, REGION_EXTENTS
+import requests
+from weather_cache import map_files, restore_bundle, save_bundle
 
 ROOT=Path(__file__).resolve().parent
 SOURCE=ROOT/'SnowDays_ECMWF.py'
@@ -32,7 +34,7 @@ def run_model(model='ecmwf'):
         configure(mod)
     out=Path(os.environ.get(prefix+'_OUTPUT_DIR',str(mod.OUTPUT_DIR)))
     out.mkdir(parents=True,exist_ok=True)
-    if list(out.glob('*.png')): raise RuntimeError(f'{model} output folder is not empty')
+    if map_files(out): raise RuntimeError(f'{model} output folder is not empty')
     mod.OUTPUT_DIR=out
     mod.MAX_RUN_AGE_H=float(os.environ.get(prefix+'_MAX_RUN_AGE_H','24'))
     if not 1<=mod.MAX_RUN_AGE_H<=48: raise ValueError('Maximum run age must be 1..48h')
@@ -42,7 +44,8 @@ def run_model(model='ecmwf'):
     areas=parse_areas(os.environ.get(prefix+'_AREAS',default))
     base_areas=tuple(a for a in ('alps','full') if a in areas or (a=='alps' and any(z.startswith('alps_') for z in areas)))
     mod.AREAS_TO_MAKE=base_areas
-    mod.GROUND_AREAS=base_areas
+    make_ground=os.environ.get(prefix+'_GROUND_SNOW', '0' if model=='gfs' else '1') != '0'
+    mod.GROUND_AREAS=base_areas if make_ground else ()
     mod.N_DAYS=int(os.environ.get(prefix+'_N_DAYS','7'))
     if not 1<=mod.N_DAYS<=7: raise ValueError('Number of forecast days must be 1..7')
     for area in base_areas:
@@ -66,17 +69,23 @@ def run_model(model='ecmwf'):
         return x,y,dem
     mod.load_dem=load_dem_for_style
     print(f'Standalone {prefix}: {areas=}, {base_areas=}, days={mod.N_DAYS}, dpi={mod.DPI}',flush=True)
-    selected_run=None; selected_windows=None
-    original_newest=mod.newest_run; original_windows=mod.day_windows
-    def record_run(session,last_lead):
-        nonlocal selected_run
-        selected_run=original_newest(session,last_lead)
-        return selected_run
-    def record_windows(run,now):
-        nonlocal selected_windows
-        selected_windows=original_windows(run,now)
-        return selected_windows
-    mod.newest_run=record_run;mod.day_windows=record_windows
+    # Check upstream availability every hour, even on a cache hit. Never
+    # reuse a forecast after its exact six-hour start window has advanced.
+    now=datetime.now(timezone.utc)
+    with requests.Session() as session:
+        session.headers.update({'User-Agent': f'SneeuwhoogteNL-{prefix}-snowdays/1.3'})
+        selected_run=mod.newest_run(session,24*(mod.N_DAYS+2))
+    age=(datetime.now(timezone.utc)-selected_run).total_seconds()/3600
+    if age>mod.MAX_RUN_AGE_H: raise RuntimeError(f'{prefix}: latest run is {age:.1f} h old')
+    selected_windows=mod.day_windows(selected_run,now)
+    expected=len(areas)*(2*mod.N_DAYS-1+(mod.N_DAYS if make_ground else 0))
+    require_tables='alps' in base_areas
+    if restore_bundle(model,selected_run,selected_windows,out,expected,require_tables):
+        print(f'{prefix} OK: {expected} standalone forecast maps (reused)',flush=True)
+        return
+    # Freeze the exact run and windows chosen above for this calculation.
+    mod.newest_run=lambda session,last_lead: selected_run
+    mod.day_windows=lambda run,now: selected_windows
     # Explicit capture after the style adapter replaces the plotting functions.
     # Only numerical 'alps' daily fields enter the regional tables, including GFS.
     try:
@@ -85,7 +94,7 @@ def run_model(model='ecmwf'):
     except ImportError:
         pass
     mod.main()
-    found=list(out.glob('*.png'));expected=len(areas)*(3*mod.N_DAYS-1)
+    found=map_files(out)
     if len(found)!=expected: raise RuntimeError(f'{prefix} produced {len(found)}/{expected} maps')
     if selected_run is None or selected_windows is None: raise RuntimeError('No selected run/windows')
     meta={'forecast_start_utc':(selected_run+timedelta(hours=selected_windows[0][0])).isoformat(),
@@ -93,8 +102,9 @@ def run_model(model='ecmwf'):
           'generated_utc':datetime.now(timezone.utc).isoformat(),
           'model_runs_utc':{prefix:selected_run.isoformat()},'map_count':len(found),'areas':list(areas),
           'days':mod.N_DAYS,'grid_steps_deg':{a:mod.GRID_STEP['alps' if a.startswith('alps_') else a] for a in areas},
-          'dpi':mod.DPI,'extra_dpi':extra_dpi,'region_extents':{a:REGION_EXTENTS[a] for a in areas}}
+          'dpi':mod.DPI,'extra_dpi':extra_dpi,'ground_snow':make_ground,'region_extents':{a:REGION_EXTENTS[a] for a in areas}}
     (out/'forecast_metadata.json').write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding='utf-8')
+    save_bundle(model,selected_run,selected_windows,out,expected,require_tables)
     print(f'{prefix} OK: {len(found)} standalone forecast maps',flush=True)
 
 

@@ -659,6 +659,7 @@ def apply_theme(name):
     RELIEF_THEME = name
     DARK.update(THEMES[name]["ui"])
     _RELIEF_CACHE.clear()
+    _PROJECTED_RELIEF_CACHE.clear()
 
 
 def fmt_pill(dt):
@@ -753,6 +754,9 @@ def dark_logo():
 
 
 _RELIEF_CACHE = {}
+# The source image was already cached in Mercator, but Cartopy reprojected
+# it for every single map. Reuse its once-warped PlateCarree raster in memory.
+_PROJECTED_RELIEF_CACHE = {}
 
 
 _DARK_TERRAIN = None
@@ -832,14 +836,41 @@ def dark_relief(ax, tiler):
 
         _RELIEF_CACHE[key] = (np.clip(rgb, 0, 1), extent, origin)
 
-    rgb, extent, origin = _RELIEF_CACHE[key]
+    import os
+    reuse_projection = os.environ.get('SNOW_PROJECTED_RELIEF', '1') != '0'
+    if reuse_projection and key in _PROJECTED_RELIEF_CACHE:
+        array, projected_extent, projected_origin = _PROJECTED_RELIEF_CACHE[key]
+        # Already in the target PlateCarree projection: no second Cartopy warp.
+        ax.imshow(array, extent=projected_extent, origin=projected_origin,
+                  transform=ccrs.PlateCarree(), interpolation='bilinear', zorder=0)
+        return True
 
-    ax.imshow(
+    rgb, extent, origin = _RELIEF_CACHE[key]
+    artist = ax.imshow(
         rgb, extent=extent, origin=origin,
         transform=tiler.crs, interpolation="bilinear",
         regrid_shape=3000, zorder=0
     )
-
+    if reuse_projection:
+        try:
+            # Cache the exact raster produced by Cartopy (only float precision
+            # is reduced to float32). Preserve masks and image orientation.
+            array = np.ma.asarray(artist.get_array())
+            if np.issubdtype(array.dtype, np.floating):
+                array = array.astype(np.float32, copy=True)
+            else:
+                array = array.copy()
+            # Keep at most the three interleaved Alpine domains and cap RAM.
+            while _PROJECTED_RELIEF_CACHE and (
+                len(_PROJECTED_RELIEF_CACHE) >= 3 or
+                sum(v[0].nbytes for v in _PROJECTED_RELIEF_CACHE.values())+array.nbytes > 650_000_000
+            ):
+                _PROJECTED_RELIEF_CACHE.pop(next(iter(_PROJECTED_RELIEF_CACHE)))
+            if array.nbytes <= 650_000_000:
+                _PROJECTED_RELIEF_CACHE[key]=(array,tuple(artist.get_extent()),artist.origin)
+                print(f'RELIEF PROJECTION CACHED: {key} ({array.nbytes/1e6:.1f} MB)',flush=True)
+        except Exception as exc:
+            print(f'::warning::Projected relief cache disabled for this map: {exc}',flush=True)
     return True
 
 
@@ -1171,11 +1202,10 @@ def finish_map_dark(
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    fig.savefig(
-        filepath,
-        dpi=DPI,
-        facecolor=DARK["bg"]
-    )
+    from weather_cache import map_path, webp_options
+    filepath = map_path(filepath)
+    options = {'pil_kwargs': webp_options()} if filepath.suffix == '.webp' else {}
+    fig.savefig(filepath, dpi=DPI, facecolor=DARK["bg"], **options)
 
     plt.close(fig)
     print("Opgeslagen:", filepath.name)

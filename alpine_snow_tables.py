@@ -257,7 +257,7 @@ def capture_figure(fig, output):
     """Called *before* saving, where the original model arrays still exist."""
     path = Path(str(output))
     name = path.name.lower()
-    if (not name.endswith(".png") or "_sneeuwval" not in name or
+    if (not name.endswith((".png", ".webp")) or "_sneeuwval" not in name or
             "_alps_" not in name or "cumulatief" in name):
         return False
     # Direct plot_snowfall hook can run before matplotlib's savefig hook;

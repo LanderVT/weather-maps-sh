@@ -24,6 +24,7 @@ import numpy as np
 import requests
 
 import map_style_reference as style
+from weather_cache import map_path, render_key, reuse_render, save_render
 
 
 # ============================================================
@@ -308,6 +309,28 @@ def render_temperature_map(
 ):
     """Render discrete temperature classes on dark terrain."""
 
+    # --------------------------------------------------------
+    # FORECAST TIME
+    # --------------------------------------------------------
+
+    valid_utc = run + timedelta(hours=lead)
+    valid_local = valid_utc.astimezone(mod.LOCAL_TZ)
+
+    # --------------------------------------------------------
+    # OUTPUT FILENAME
+    # --------------------------------------------------------
+
+    outfile = mod.OUTPUT_DIR / (
+        f"icon_d2_temperatuur_{target_m}m_{area}_"
+        f"{run:%Y%m%d_%H}z_"
+        f"f{lead:03d}_"
+        f"{valid_utc:%Y%m%d_%H}z.png"
+    )
+
+    outfile = map_path(outfile)
+    key = render_key(outfile,field_c,terrain_mask,x,y,settings=(extent,style.DPI,target_m))
+    if reuse_render(outfile,key): return outfile
+
     fig, ax, proj = style.dark_axes(extent)
 
     cmap, norm = temperature_colormap()
@@ -385,24 +408,6 @@ def render_temperature_map(
                 collection.set_linewidth(0.0)
 
     # --------------------------------------------------------
-    # FORECAST TIME
-    # --------------------------------------------------------
-
-    valid_utc = run + timedelta(hours=lead)
-    valid_local = valid_utc.astimezone(mod.LOCAL_TZ)
-
-    # --------------------------------------------------------
-    # OUTPUT FILENAME
-    # --------------------------------------------------------
-
-    outfile = mod.OUTPUT_DIR / (
-        f"icon_d2_temperatuur_{target_m}m_{area}_"
-        f"{run:%Y%m%d_%H}z_"
-        f"f{lead:03d}_"
-        f"{valid_utc:%Y%m%d_%H}z.png"
-    )
-
-    # --------------------------------------------------------
     # DARK HEADER, FOOTER AND REGULAR LEGEND
     # --------------------------------------------------------
 
@@ -423,6 +428,7 @@ def render_temperature_map(
         run,
     )
 
+    save_render(outfile,key)
     return outfile
 
 

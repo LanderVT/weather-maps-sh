@@ -1,8 +1,7 @@
 """Cloud runner: Hybrid + ECMWF + ICON-D2 + GFS -> GitHub Pages.
 
 Runs the original science scripts in an isolated HOME, never uploads GRIB/NetCDF
-or intermediate arrays. Every publish is a new self-contained website; there is
-no carryover of old maps when one of the models fails.
+or intermediate arrays. Every publish is a new self-contained website; verified model-run/window cache hits are reused, never stale fallback after a failure.
 """
 from __future__ import annotations
 
@@ -18,6 +17,8 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+from weather_cache import cache_root, map_files, clear_snapshots, prune
 from weather_regions import REGION_NAMES
 
 ROOT = Path(__file__).resolve().parent
@@ -31,7 +32,7 @@ SOURCES = (
     "SnowAll_ICON-D2.py", "run_icon_d2.py", "icon_d2_temperature.py",
     "SnowDays_GFS.py", "run_gfs.py", "dwd_icon_native.py",
     "weather_regions.py", "map_style_reference.py", "snow_dark_adapter.py",
-    "alpine_snow_tables.py", "enable_alpine_capture.py",
+    "alpine_snow_tables.py", "enable_alpine_capture.py", "weather_cache.py",
 )
 MODELS = ("hybrid", "ecmwf", "icon_d2", "gfs")
 MODEL_NAMES = {
@@ -125,7 +126,7 @@ def collect_models(errors: dict[str, str]) -> dict[str, dict]:
     for model in MODELS:
         folder = MAPS / model
         images = sorted(
-            p for p in folder.glob("*.png")
+            p for p in map_files(folder)
             if p.is_file() and p.stat().st_size > 100
         )
         meta_path = folder / "forecast_metadata.json"
@@ -161,40 +162,41 @@ def make_site(errors: dict[str, str] | None = None) -> str:
     SITE.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc)
 
-    # GitHub Pages has a 1 GB site limit. Compact published PNGs when needed,
-    # keeping map names and links stable; the original numeric fields are untouched.
+    # PNG is the production default. Copy only once. Never publish model
+    # or numerical cache files. Retain the proven size fallback.
     from PIL import Image
-    total_bytes = sum(p.stat().st_size for m in results.values() for p in m['images'])
-    compact = total_bytes > 650_000_000
-    print(f'Publishing PNGs: {total_bytes/1e6:.1f} MB raw; compact={compact}',flush=True)
-    for model, result in results.items():
-        if result['available']:
-            destination = SITE / 'maps' / model
-            destination.mkdir(parents=True, exist_ok=True)
-            for source in result['images']:
-                target = destination / source.name
-                if compact:
-                    # PNG palette compression (256 colors) is a display-only
-                    # fallback. Preserve opaque dark theme and crisp text.
-                    with Image.open(source) as im:
-                        rgb=im.convert('RGB')
-                        rgb.quantize(colors=256, method=Image.Quantize.FASTOCTREE,
-                                     dither=Image.Dither.NONE).save(target,optimize=True)
-                else:
-                    shutil.copy2(source,target)
-    total_bytes = sum(p.stat().st_size for p in SITE.rglob('*.png'))
-    if total_bytes > 750_000_000:
-        # Preserve as many complete model panels as possible, rather than
-        # wiping the website. Largest optional panels are removed first.
-        for model in sorted(MODELS,key=lambda m:sum(p.stat().st_size for p in (SITE/'maps'/m).glob('*.png')),reverse=True):
-            if total_bytes <= 750_000_000: break
+    total_bytes=sum(p.stat().st_size for m in results.values() for p in m['images'])
+    compact=total_bytes>650_000_000
+    print(f'Publishing maps: {total_bytes/1e6:.1f} MB; compact={compact}',flush=True)
+    for model,result in results.items():
+        if not result['available']: continue
+        destination=SITE/'maps'/model; destination.mkdir(parents=True,exist_ok=True)
+        for source in result['images']:
+            target=destination/source.name
+            if compact:
+                # Size fallback only. Preserve full dimensions and labels.
+                # WebP quality 92 avoids 256-colour palette quantization.
+                with Image.open(source) as im:
+                    rgb=im.convert('RGB')
+                    if source.suffix=='.webp':
+                        rgb.save(target,format='WEBP',quality=92,method=3)
+                    else:
+                        rgb.quantize(colors=256,method=Image.Quantize.FASTOCTREE,dither=Image.Dither.NONE).save(target,optimize=True)
+            else:
+                shutil.copy2(source,target)
+    total_bytes=sum(p.stat().st_size for model in MODELS for p in map_files(SITE/'maps'/model))
+    if total_bytes>750_000_000:
+        for model in sorted(MODELS,key=lambda m:sum(p.stat().st_size for p in map_files(SITE/'maps'/m)),reverse=True):
+            if total_bytes<=750_000_000: break
             dest=SITE/'maps'/model
-            size=sum(p.stat().st_size for p in dest.glob('*.png'))
+            size=sum(p.stat().st_size for p in map_files(dest))
             if not size: continue
-            shutil.rmtree(dest)
-            total_bytes-=size
+            shutil.rmtree(dest);total_bytes-=size
             results[model].update(available=False,error='Site size limit exceeded; lower model DPI',images=[],metadata={})
-    
+    # A failed/missing model must not contribute misleading partial tables.
+    for model,result in results.items():
+        if not result['available']: clear_snapshots(model)
+
     successes = sum(int(r["available"]) for r in results.values())
     overall = "ok" if successes == len(MODELS) else "partial" if successes > 0 else "error"
     status = {
@@ -214,6 +216,7 @@ def make_site(errors: dict[str, str] | None = None) -> str:
             "model_runs_utc": meta.get("model_runs_utc", {}),
             "areas": meta.get("areas", ["alps"]),
             "days": meta.get("days"),
+            "generated_utc": meta.get("generated_utc"),
         }
     (SITE / "status.json").write_text(json.dumps(status, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -231,10 +234,11 @@ def make_site(errors: dict[str, str] | None = None) -> str:
                 name = escape(source.name, quote=True)
                 label = escape(display_title(source.name))
                 url = f"maps/{model}/{name}"
+                version = escape(str(meta.get("generated_utc") or now.isoformat()),quote=True)
                 groups[area][map_group(source.name)].append(
                     f'<article class="map-card"><div class="map-frame">'
                     f'<a class="map-image-link" href="{url}" target="_blank" rel="noopener">'
-                    f'<img loading="lazy" src="{url}?v={int(now.timestamp())}" alt="{label}"></a>'
+                    f'<img loading="lazy" src="{url}?v={version}" alt="{label}"></a>'
                     f'</div><p>{label}</p></article>'
                 )
             region_views = []
@@ -267,10 +271,11 @@ def make_site(errors: dict[str, str] | None = None) -> str:
                          f"· sneeuw- en vorstgrens om de 6 uur")
             else:
                 intro = MODEL_NAMES[model]
-            detail = f'<p class="detail">{runs}</p>' if runs else ""
+            generated = escape(str(meta.get('generated_utc','')).replace('T',' ')[:16])
+            detail = f'<p class="detail">{runs}'+(f' · Kaarten berekend: {generated} UTC' if generated else '')+'</p>' if runs else ""
             markup = (
                 f'<p class="panel-intro">{intro}</p>{detail}'
-                f'<div class="model-status good">Nieuwe kaarten beschikbaar</div>'
+                f'<div class="model-status good">Actuele modelkaarten beschikbaar</div>'
                 f'{sections}'
             )
         else:
@@ -375,7 +380,7 @@ if (Date.now() - updated > 6*60*60*1000) {{
     (SITE / "index.html").write_text(html, encoding="utf-8")
     print(
         f"Website: {overall}; " + ", ".join(
-            f"{MODEL_NAMES[m]} {len(results[m]['images'])} PNG" for m in MODELS
+            f"{MODEL_NAMES[m]} {len(results[m]['images'])} maps" for m in MODELS
         ) + f"; total {total_bytes / 1e6:.1f} MB", flush=True,
     )
     return overall
@@ -428,6 +433,14 @@ def main() -> None:
     errors: dict[str, str] = {}
     try:
         ensure_logo(WORK / "home")
+        persistent=cache_root()
+        if persistent is not None:
+            persistent.mkdir(parents=True,exist_ok=True)
+            (persistent/'data').mkdir(exist_ok=True)
+            (persistent/'cartopy').mkdir(exist_ok=True)
+            home_data=WORK/'home'/'Documents'/'SneeuwhoogteNL'/'data'
+            home_data.parent.mkdir(parents=True,exist_ok=True)
+            home_data.symlink_to(persistent/'data',target_is_directory=True)
         env = os.environ.copy()
         env.update({
             "HOME": str(WORK / "home"),
@@ -441,24 +454,36 @@ def main() -> None:
             "PYTHONUNBUFFERED": "1",
             "MPLBACKEND": "Agg",
         })
+        if persistent is not None:
+            env['XDG_DATA_HOME']=str(persistent/'cartopy')
         for model, script in (("hybrid", "SnowHybrid.py"), ("ecmwf", "run_ecmwf.py"),
                               ("icon_d2", "run_icon_d2.py"), ("gfs", "run_gfs.py")):
             print(f"\n=== RUNNING {MODEL_NAMES[model]} ===", flush=True)
+            started=time.monotonic()
+            clear_snapshots(model)
             try:
                 subprocess.run([sys.executable, str(ROOT / script)], cwd=ROOT, env=env, check=True)
             except subprocess.CalledProcessError as exc:
                 errors[model] = f"{script} returned exit code {exc.returncode}"
                 print(f"ERROR: {MODEL_NAMES[model]} failed: {exc}", file=sys.stderr, flush=True)
+            finally:
+                print(f'TIMING {model}: {(time.monotonic()-started)/60:.1f} min',flush=True)
     except Exception as exc:
         for model in MODELS:
             errors.setdefault(model, f"{type(exc).__name__}: {exc}")
         print(f"RUNNER ERROR: {exc}", file=sys.stderr, flush=True)
     finally:
         try:
+            started=time.monotonic()
             make_site(errors)
+            print(f'TIMING website: {(time.monotonic()-started)/60:.1f} min',flush=True)
         finally:
             shutil.rmtree(WORK, ignore_errors=True)
-            print("All temporary model downloads and working maps removed.", flush=True)
+            try:
+                prune()
+            except OSError as exc:
+                print(f"::warning::Cache cleanup failed: {exc}",flush=True)
+            print("Temporary working maps removed; bounded persistent cache retained when enabled.", flush=True)
 
 
 if __name__ == "__main__":

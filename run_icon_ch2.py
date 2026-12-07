@@ -22,6 +22,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from weather_cache import map_files
 
 import numpy as np
 import requests
@@ -106,7 +107,7 @@ def main() -> None:
 
     out = Path(os.environ["ICON_CH2_OUTPUT_DIR"])
     out.mkdir(parents=True, exist_ok=True)
-    if any(out.glob("*.png")):
+    if map_files(out):
         raise RuntimeError("ICON-CH2 output folder is not empty at start")
 
     mod.OUTPUT_DIR = out
@@ -181,7 +182,7 @@ def main() -> None:
                     rain=np.where(land, total_rain, np.nan), total=True,
                 )
 
-    found = sorted(out.glob("*.png"))
+    found = map_files(out)
     expected = 2 * days - 1
     if len(found) != expected:
         raise RuntimeError(f"ICON-CH2 generated {len(found)} instead of {expected} maps")

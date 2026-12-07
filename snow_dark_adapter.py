@@ -18,6 +18,7 @@ from matplotlib.colors import BoundaryNorm, ListedColormap, LinearSegmentedColor
 
 import map_style_reference as style
 from weather_regions import REGION_EXTENTS
+from weather_cache import map_path, render_key, reuse_render, save_render
 
 # Exact dezelfde neutrale tint voor sneeuwgrens en vorstgrens.
 ICON_D2_MASK_GRAY = "#c8cdd3"
@@ -117,9 +118,6 @@ def _plot_rgba(ax, proj, rgba, x, y):
 def render_snowdays(lib, data, x, y, extent, area, run, start, end,
                     rain=None, total=False, *, terrain=None):
     """Replacement for *plot_snowfall* only, matching original filenames."""
-    fig, ax, proj = style.dark_axes(extent)
-    rgba = _rgba_snow(data, x, y, terrain)
-    _plot_rgba(ax, proj, rgba, x, y)
     start_dt = (run + timedelta(hours=start)).astimezone(lib.LOCAL_TZ)
     end_dt = (run + timedelta(hours=end)).astimezone(lib.LOCAL_TZ)
 
@@ -141,6 +139,12 @@ def render_snowdays(lib, data, x, y, extent, area, run, start, end,
         )
         date_text = f"{style.fmt_pill(start_dt)}  →  {style.fmt_pill(end_dt)}"
 
+    outfile = map_path(outfile)
+    key = render_key(outfile, data, x, y, terrain, settings=(extent, style.DPI, start, end))
+    if reuse_render(outfile,key): return
+    fig, ax, proj = style.dark_axes(extent)
+    rgba = _rgba_snow(data, x, y, terrain)
+    _plot_rgba(ax, proj, rgba, x, y)
     cmap, norm = style.snow_dark_cmap()
     fig_title = f"{product} – {style.region_title(area)}"
     style.finish_map_dark(
@@ -150,6 +154,7 @@ def render_snowdays(lib, data, x, y, extent, area, run, start, end,
         [str(t) for t in style.SNOW_LEVELS[:-1]] + [f"{style.SNOW_LEVELS[-1]}+"],
         outfile, extent, area, run,
     )
+    save_render(outfile,key)
 
 
 def install_snowdays(mod, *, render_areas=None, extra_dpi=None):
@@ -207,6 +212,15 @@ def install_icon_d2(mod):
         if hsurf is not None:
             terrain_state.update(terrain=hsurf, x=x, y=y)
             terrain_for_display(x, y, hsurf)
+        noun = "Vorstgrens" if kind == "hzerocl" else "Sneeuwgrens"
+        stem = "icon_d2_vorstgrens" if kind == "hzerocl" else "icon_d2_sneeuwgrens"
+        outfile = mod.OUTPUT_DIR / (
+            f"{stem}_{area}_{run:%Y%m%d_%H}z_f{step:03d}_"
+            f"{(run + timedelta(hours=step)):%Y%m%d_%H}z.png"
+        )
+        outfile = map_path(outfile)
+        key = render_key(outfile,field,x,y,hsurf,settings=(extent,style.DPI,kind))
+        if reuse_render(outfile,key): return
         fig, ax, proj = style.dark_axes(extent)
         cmap = LinearSegmentedColormap.from_list(
             kind, mod.ALT_COLORS, N=len(mod.ALT_LEVELS)-1,
@@ -229,12 +243,6 @@ def install_icon_d2(mod):
                 antialiased=False,
             )
             print(f"{kind}: {int(mask.sum())} grey terrain cells", flush=True)
-        noun = "Vorstgrens" if kind == "hzerocl" else "Sneeuwgrens"
-        stem = "icon_d2_vorstgrens" if kind == "hzerocl" else "icon_d2_sneeuwgrens"
-        outfile = mod.OUTPUT_DIR / (
-            f"{stem}_{area}_{run:%Y%m%d_%H}z_f{step:03d}_"
-            f"{(run + timedelta(hours=step)):%Y%m%d_%H}z.png"
-        )
         valid_time = (run + timedelta(hours=step)).astimezone(mod.LOCAL_TZ)
         ticks = list(range(0, int(mod.ALT_LEVELS[-1])+1, 500))
         style.finish_map_dark(
@@ -244,19 +252,22 @@ def install_icon_d2(mod):
             [str(t) for t in ticks[:-1]] + [f"{ticks[-1]}+"],
             outfile, extent, area, run,
         )
+        save_render(outfile,key)
 
     def snowfall(data, x, y, extent, area, run, name, start, end):
-        # Preserve the original map interpolation and DWD precipitation.
-        xf, yf, zf = mod.interpolate_snow(x, y, data, extent, area)
-        fig, ax, proj = style.dark_axes(extent)
         terr = terrain_state["terrain"]
         if terr is not None and np.shape(terr) != np.shape(data):
             terr = None
-        rgba = style.shade_snow_rgba(xf, yf, zf, x, y, terr)
-        _plot_rgba(ax, proj, rgba, xf, yf)
-        outfile = mod.OUTPUT_DIR / (
+        outfile = map_path(mod.OUTPUT_DIR / (
             f"icon_d2_verse_sneeuw_{area}_{run:%Y%m%d_%H}z_{name}.png"
-        )
+        ))
+        key = render_key(outfile,data,x,y,terr,settings=(extent,style.DPI,start,end))
+        if reuse_render(outfile,key): return
+        # Preserve original map interpolation and DWD precipitation.
+        xf, yf, zf = mod.interpolate_snow(x,y,data,extent,area)
+        fig, ax, proj = style.dark_axes(extent)
+        rgba = style.shade_snow_rgba(xf,yf,zf,x,y,terr)
+        _plot_rgba(ax,proj,rgba,xf,yf)
         start_dt = (run + timedelta(hours=start)).astimezone(mod.LOCAL_TZ)
         end_dt = (run + timedelta(hours=end)).astimezone(mod.LOCAL_TZ)
         product = "Cumulatieve sneeuwval" if name == "cumulatief" else "Sneeuwval"
@@ -269,6 +280,7 @@ def install_icon_d2(mod):
             [str(t) for t in style.SNOW_LEVELS[:-1]] + [f"{style.SNOW_LEVELS[-1]}+"],
             outfile, extent, area, run,
         )
+        save_render(outfile,key)
 
     mod.plot_altitude = altitude
     mod.plot_snowfall = snowfall

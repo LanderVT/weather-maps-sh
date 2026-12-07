@@ -70,6 +70,8 @@ def download(session, folder, url, name):
     folder.mkdir(parents=True, exist_ok=True)
     out = folder / name
     if valid_grib(out):
+        os.utime(out,None)
+        print(f"DATA CACHE HIT: {out.name}",flush=True)
         return out
     part = out.with_suffix('.part')
     for attempt in range(3):

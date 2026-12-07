@@ -383,7 +383,8 @@ def download_step(session, run, lead):
     out = DATA_DIR / f"ecmwf_{run:%Y%m%d%H}_{lead:03d}.grib2"
 
     if out.is_file() and out.stat().st_size > 1000:
-        print("In cache:", out.name)
+        os.utime(out,None)
+        print("DATA CACHE HIT:", out.name)
         return out
 
     print("Downloading:", out.name)
@@ -1476,10 +1477,9 @@ def iterate_steps(session, run, steps, area, include_ground_temp=True):
 
 def main():
 
-    print(
-        f"\n{MODEL_LABEL}: sneeuwval + regen per dag en nieuwe sneeuw op de "
-        f"grond, {N_DAYS} dagen, gedownscaled"
-    )
+    ground = any(a in globals().get("GROUND_AREAS", ("alps",)) for a in AREAS_TO_MAKE)
+    ground_label = " en nieuwe sneeuw op de grond" if ground else ""
+    print(f"\n{MODEL_LABEL}: sneeuwval + regen per dag{ground_label}, {N_DAYS} dagen, gedownscaled")
 
     now = datetime.now(timezone.utc)
 
