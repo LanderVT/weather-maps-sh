@@ -31,14 +31,15 @@ SOURCES = (
     "SnowDays_ICON-D2.py", "SnowDays_ECMWF.py", "run_ecmwf.py",
     "SnowAll_ICON-D2.py", "run_icon_d2.py", "icon_d2_temperature.py",
     "SnowDays_GFS.py", "run_gfs.py", "dwd_icon_native.py",
+    "SnowDays_ICON_EU.py", "run_icon_eu.py",
     "weather_regions.py", "map_style_reference.py", "snow_dark_adapter.py",
     "icon_d2_snow_detail.py",
     "alpine_snow_tables.py", "enable_alpine_capture.py", "weather_cache.py",
 )
-MODELS = ("hybrid", "ecmwf", "icon_d2", "gfs")
+MODELS = ("hybrid", "ecmwf", "icon_d2", "gfs", "icon_eu")
 MODEL_NAMES = {
     "hybrid": "Hybrid Model", "ecmwf": "ECMWF Model",
-    "icon_d2": "ICON-D2 Model", "gfs": "GFS Model"
+    "icon_d2": "ICON-D2 Model", "gfs": "GFS Model", "icon_eu": "ICON-EU Model"
 }
 GROUPS = (
     "Sneeuwval per dag", "Cumulatieve sneeuwval", "Nieuwe sneeuw op de grond",
@@ -155,7 +156,7 @@ def collect_models(errors: dict[str, str]) -> dict[str, dict]:
 
 
 def make_site(errors: dict[str, str] | None = None) -> str:
-    """Publish four independent model tabs (or explicit error panels)."""
+    """Publish five independent model tabs (or explicit error panels)."""
     errors = errors or {}
     results = collect_models(errors)
     if SITE.exists():
@@ -187,7 +188,7 @@ def make_site(errors: dict[str, str] | None = None) -> str:
                 shutil.copy2(source,target)
     total_bytes=sum(p.stat().st_size for model in MODELS for p in map_files(SITE/'maps'/model))
     if total_bytes>750_000_000:
-        for model in sorted(MODELS,key=lambda m:sum(p.stat().st_size for p in map_files(SITE/'maps'/m)),reverse=True):
+        for model in sorted(MODELS,key=lambda m:(m=="icon_eu",sum(p.stat().st_size for p in map_files(SITE/'maps'/m))),reverse=True):
             if total_bytes<=750_000_000: break
             dest=SITE/'maps'/model
             size=sum(p.stat().st_size for p in map_files(dest))
@@ -265,7 +266,7 @@ def make_site(errors: dict[str, str] | None = None) -> str:
             )
             if model == "hybrid":
                 intro = f"48 uur · {len(result['images'])} kaarten · {len(model_runs)} modellen"
-            elif model in ("ecmwf", "gfs"):
+            elif model in ("ecmwf", "gfs", "icon_eu"):
                 regions = ", ".join(REGION_NAMES.get(a,a) for a in meta.get("areas", []))
                 intro = f"{escape(str(meta.get('days', 7)))} dagen · {regions} · {len(result['images'])} kaarten"
             elif model == "icon_d2":
@@ -304,7 +305,7 @@ def make_site(errors: dict[str, str] | None = None) -> str:
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-<title>Sneeuwhoogte · Hybrid, ECMWF, ICON-D2 & GFS</title>
+<title>Sneeuwhoogte · Hybrid, ECMWF, ICON-D2, ICON-EU & GFS</title>
 <style>
 :root {{ color-scheme:light; font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif; }}
 * {{ box-sizing:border-box; }}
@@ -340,7 +341,7 @@ footer {{ max-width:1240px; margin:0 auto; color:#65758b; padding:0 18px 28px; f
 </head>
 <body>
 <header><h1>Sneeuwverwachting Alpen &amp; West-Europa</h1>
-<p>Hybride voorspelling, ECMWF, ICON-D2 en GFS als afzonderlijke modellen</p>
+<p>Hybride voorspelling, ECMWF, ICON-D2, ICON-EU en GFS als afzonderlijke modellen</p>
 <p>Laatst verwerkt: {now_str}</p></header>
 <main>
 <nav class="tabs" role="tablist" aria-label="Kies het weermodel">
@@ -348,14 +349,15 @@ footer {{ max-width:1240px; margin:0 auto; color:#65758b; padding:0 18px 28px; f
 <button type="button" id="tab-ecmwf" class="tab" role="tab" aria-controls="panel-ecmwf" aria-selected="false" data-model="ecmwf">ECMWF Model</button>
 <button type="button" id="tab-icon_d2" class="tab" role="tab" aria-controls="panel-icon_d2" aria-selected="false" data-model="icon_d2">ICON-D2 Model</button>
 <button type="button" id="tab-gfs" class="tab" role="tab" aria-controls="panel-gfs" aria-selected="false" data-model="gfs">GFS Model</button>
+<button type="button" id="tab-icon_eu" class="tab" role="tab" aria-controls="panel-icon_eu" aria-selected="false" data-model="icon_eu">ICON-EU Model</button>
 </nav>
 {''.join(panels)}
 </main>
 <footer>Experimentele sneeuwverwachting, geen officiële waarschuwing. Bronnen: Météo-France, GeoSphere Austria, MeteoSwiss, DWD, ECMWF en NOAA/NCEP (GFS). Controleer de modelrun en het actualiteitstijdstip.</footer>
 <script>
 function selectModel(model) {{
-  if (!['hybrid','ecmwf','icon_d2','gfs'].includes(model)) model='hybrid';
-  for (const key of ['hybrid','ecmwf','icon_d2','gfs']) {{
+  if (!['hybrid','ecmwf','icon_d2','gfs','icon_eu'].includes(model)) model='hybrid';
+  for (const key of ['hybrid','ecmwf','icon_d2','gfs','icon_eu']) {{
     document.getElementById('panel-'+key).hidden = key !== model;
     document.getElementById('tab-'+key).setAttribute('aria-selected', String(key === model));
   }}
@@ -410,7 +412,7 @@ def check_sources() -> None:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         print(f"  Model script OK: {path.name}", flush=True)
-    for path in (ROOT / "SnowAll_ICON-D2.py", ROOT / "run_icon_d2.py", ROOT / "run_gfs.py"):
+    for path in (ROOT / "SnowAll_ICON-D2.py", ROOT / "run_icon_d2.py", ROOT / "run_gfs.py", ROOT / "run_icon_eu.py"):
         spec = importlib.util.spec_from_file_location("check_" + path.stem.replace("-", "_"), path)
         if spec is None or spec.loader is None:
             raise RuntimeError("Cannot import " + path.name)
@@ -436,7 +438,7 @@ def main() -> None:
         shutil.rmtree(WORK)
     if SITE.exists():
         shutil.rmtree(SITE)
-    for folder in (MAPS / "hybrid", MAPS / "ecmwf", MAPS / "icon_d2", MAPS / "gfs", WORK / "home", WORK / "tmp", WORK / "matplotlib"):
+    for folder in (MAPS / "hybrid", MAPS / "ecmwf", MAPS / "icon_d2", MAPS / "gfs", MAPS / "icon_eu", WORK / "home", WORK / "tmp", WORK / "matplotlib"):
         folder.mkdir(parents=True, exist_ok=True)
     errors: dict[str, str] = {}
     try:
@@ -459,18 +461,23 @@ def main() -> None:
             "ECMWF_OUTPUT_DIR": str(MAPS / "ecmwf"),
             "ICON_D2_OUTPUT_DIR": str(MAPS / "icon_d2"),
             "GFS_OUTPUT_DIR": str(MAPS / "gfs"),
+            "ICON_EU_OUTPUT_DIR": str(MAPS / "icon_eu"),
             "PYTHONUNBUFFERED": "1",
             "MPLBACKEND": "Agg",
         })
         if persistent is not None:
             env['XDG_DATA_HOME']=str(persistent/'cartopy')
         for model, script in (("hybrid", "SnowHybrid.py"), ("ecmwf", "run_ecmwf.py"),
-                              ("icon_d2", "run_icon_d2.py"), ("gfs", "run_gfs.py")):
+                              ("icon_d2", "run_icon_d2.py"), ("gfs", "run_gfs.py"), ("icon_eu", "run_icon_eu.py")):
             print(f"\n=== RUNNING {MODEL_NAMES[model]} ===", flush=True)
             started=time.monotonic()
             clear_snapshots(model)
             try:
-                subprocess.run([sys.executable, str(ROOT / script)], cwd=ROOT, env=env, check=True)
+                timeout = 60 * float(env.get("ICON_EU_TIMEOUT_MINUTES", "25")) if model == "icon_eu" else None
+                subprocess.run([sys.executable, str(ROOT / script)], cwd=ROOT, env=env, check=True, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                errors[model] = f"{script} exceeded {exc.timeout/60:g} minutes"
+                print(f"::warning::{MODEL_NAMES[model]} timed out; continuing publication", flush=True)
             except subprocess.CalledProcessError as exc:
                 errors[model] = f"{script} returned exit code {exc.returncode}"
                 print(f"ERROR: {MODEL_NAMES[model]} failed: {exc}", file=sys.stderr, flush=True)

@@ -1,35 +1,21 @@
-# Sneeuwhoogte: middelgebergtes en Botrange
+# ICON-EU voor Sneeuwhoogte.nl
 
-Gebaseerd op de laatste PNG-/zoom-/ICON-D2-update. Vervang alleen de vier
-Python-bestanden in de hoofdmap van de GitHub-repository:
+Gebaseerd op de laatste versie met Hybrid/GFS-zooms, ICON-D2 DEM-downscaling, middelgebergtes en Botrange. Behoud alle overige bestanden.
 
-- `alpine_snow_tables.py`
-- `weather_regions.py`
-- `weather_cache.py`
-- `run_ecmwf.py`
+1. Upload de 11 Python-bestanden uit deze ZIP naar de hoofdmap van de bestaande repository. Vervang bestanden met dezelfde naam. `SnowDays_ICON_EU.py`, `run_icon_eu.py` en `test_icon_eu.py` zijn nieuw.
+2. Vervang de inhoud van je bestaande YAML in `.github/workflows/` door `workflow_optimized.yml` (maak geen tweede workflow).
+3. Commit en voer de workflow uit.
 
-Geen aanpassing aan de bestaande YAML nodig. De huidige workflow moet
-`ECMWF_AREAS` en `GFS_AREAS` met `full` bevatten, zoals in de laatste update.
-Behoud alle andere bestanden, inclusief de ICON-D2-downscaling en Hybrid-zoom.
+## ICON-EU
+- Afzonderlijk model, geen wijziging van Hybrid-gewichten.
+- DWD native GRIB2 v1, hoofdcycli 00/06/12/18 UTC met +120 uur. Nieuwste complete hoofdcyclus; zesuurlijkse modelvelden; maximaal vijf UTC-kalenderdagen (eerste/laatste kunnen gedeeltelijk zijn), geen extrapolatie buiten +120 uur.
+- Dezelfde sneeuwvalfractie, variabele dichtheid en hoogtecorrectie als de bestaande sneeuwmodellen; ICON-EU-specifieke orografische gladmaakschaal 0.10 graden. De native celvelden worden lineair geremapt naar een regionaal tussenrooster (0.04 graden) en daarna naar het DEM (Alpen 0.008, Benelux 0.012 graden). Het fijnere raster is downscaling, niet de effectieve modelresolutie.
+- Alpen, Westelijke Alpen, Oostelijke Alpen en Benelux/Vogezen/Sauerland/Zwarte Woud. Maximaal 36 PNG-kaarten: vijf dagkaarten en vier cumulatieve kaarten per regio. Geen nieuwe-sneeuw-op-de-grond, temperatuur- of sneeuwgrenskaarten voor ICON-EU.
+- Beide sneeuwtabellen gebruiken dezelfde numerieke velden als de kaarten. Alpen P25-P75 afgerond op 5 cm, middelgebergtes op 1 cm.
+- Regionale .npz-velden per run en lead worden gedeeld tussen de twee basisgebieden en in de cache bewaard. Complete kaartbundels worden alleen hergebruikt bij dezelfde run, vensters en instellingen. Oude caches kunnen door gewijzigde sleutels vervallen bij de eerste run.
+- PNG behouden; ICON-EU wordt als eerste weggelaten als de totale site te groot is voor de bestaande publicatielimiet. Bij timeout (25 minuten) of modelproblemen blijven de andere modellen publiceerbaar.
 
-Onder Sneeuwtabellen komt een tweede tabel voor de Ardennen/Hoge Venen,
-Sauerland, Vogezen en Zwarte Woud, met ECMWF en GFS (tot zeven dagen),
-hoogtekeuze 400/600/800/1000/1200/1400 m (+/-100 m) en afronding op 1 cm.
-De regio's zijn indicatieve polygonen en minimaal 15 geldige rastercellen
-zijn vereist. Een streepje betekent onvoldoende data, niet nul sneeuw.
-De totaalkolom gebruikt waar beschikbaar de echte per-pixel cumulatieve P25-P75.
-De bestaande Alpentabellen blijven ongewijzigd (5 cm afronding).
+## Verificatie
+Alle bestaande offline integratie-, optimalisatie- en tabeltests, nieuwe ICON-EU-tests en de capture-hook installatie zijn geslaagd. De YAML is syntactisch gevalideerd. De DWD v1 parameterlijst is online gecontroleerd. Er is nog geen live GRIB-decode of volledige GitHub-run uitgevoerd; echte bestandsbeschikbaarheid, rekentijd, kleurweergave en kaartgrootte moeten bij de volgende workflow worden geverifieerd.
 
-Botrange vervangt Ovifat, met de coördinaten van het eigenlijke Signaal van
-Botrange (6.09255 E, 50.50158 N). De naam krijgt prioriteit bij de kaartlabels.
-De naam van het Benelux-domein vermeldt nu ook het Zwarte Woud.
-
-De tabellen gebruiken de reeds berekende numerieke dagvelden van de `full`
-kaarten. Geen extra downloads of extra kaartgeneratie nodig. Caches bewaren
-voortaan zowel Alpen- als middelgebergte-snapshots; incomplete bundles worden
-niet hergebruikt. Het bestaande cachebeleid blijft verder hetzelfde, dus de
-eerste run kan trager zijn door gewijzigde cache-sleutels.
-
-Offline: bestaande en nieuwe tabel-self-tests, PNG-cache, bundle-cache,
-GFS zonder grondsneeuw, HTML-publicatie en compilatie geslaagd. Volledige
-live-modelrun en kaartweergave nog te verifiëren op GitHub Actions.
+Zoek in de logs op `ICON-EU v1 run`, `ICON_EU OK`, `TIMING icon_eu`, `ICON_EU CACHE HIT` en `Website: ok`. Controleer ook het aantal kaarten (maximaal 36) en beide regionale tabellen.

@@ -55,7 +55,7 @@ def fingerprint():
         if p.is_file():
             h.update(p.name.encode()); h.update(p.read_bytes())
     for k, v in sorted(os.environ.items()):
-        if k.startswith(('SNOW_', 'ECMWF_', 'GFS_', 'ICON_D2_', 'HYBRID_')) and k not in ('SNOW_CACHE_DIR','SNOW_REGION_CACHE') and not k.endswith('_OUTPUT_DIR'):
+        if k.startswith(('SNOW_', 'ECMWF_', 'GFS_', 'ICON_D2_', 'ICON_EU_', 'HYBRID_')) and k not in ('SNOW_CACHE_DIR','SNOW_REGION_CACHE') and not k.endswith('_OUTPUT_DIR'):
             h.update(f'{k}={v}\n'.encode())
     for pkg in ('numpy','scipy','matplotlib','cartopy','pillow','eccodes'):
         try: h.update(f'{pkg}={version(pkg)}\n'.encode())
@@ -238,7 +238,7 @@ def prune():
         if not p.is_file(): continue
         if p.name.endswith(('.part','.tmp')):
             p.unlink(missing_ok=True); continue
-        if p.suffix not in ('.grib2','.grib','.bz2','.nc'): continue
+        if p.suffix not in ('.grib2','.grib','.bz2','.nc') and not (p.suffix=='.npz' and p.name.startswith('icon-eu-subset_')): continue
         if p.name.startswith(('horizontal_constants','arome_001_constant')): continue
         # Common forecast filenames carry YYYYMMDDHH. For other filenames,
         # use mtime solely for eviction, never for model selection.
@@ -252,7 +252,7 @@ def prune():
     cap = int(float(os.environ.get('SNOW_DATA_CACHE_MB','1000'))*1_000_000)
     total = sum(p.stat().st_size for p in files)
     # Keep global/DWD inputs preferentially; AROME-AT chunks often shift.
-    for p in sorted(files,key=lambda p:(p.name.startswith(('ecmwf_','gfs_subset_','icon-d2-native_')),p.stat().st_mtime)):
+    for p in sorted(files,key=lambda p:(p.name.startswith(('ecmwf_','gfs_subset_','icon-d2-native_','icon-eu-subset_','icon-eu-native_')),p.stat().st_mtime)):
         if total <= cap: break
         total -= p.stat().st_size; p.unlink(missing_ok=True)
     rendered = list((root/'rendered').rglob('*.webp'))+list((root/'rendered').rglob('*.png'))
@@ -261,7 +261,7 @@ def prune():
     for p in sorted(rendered,key=lambda p:p.stat().st_mtime):
         if total_render <= render_cap: break
         total_render-=p.stat().st_size; p.unlink(missing_ok=True)
-    print(f'CACHE SIZE: model downloads {total/1e6:.1f} MB; rendered maps {total_render/1e6:.1f} MB (plus two latest bundles and static terrain)',flush=True)
+    print(f'CACHE SIZE: model downloads {total/1e6:.1f} MB; rendered maps {total_render/1e6:.1f} MB (plus latest model bundles and static terrain)',flush=True)
 
 
 if __name__ == '__main__':

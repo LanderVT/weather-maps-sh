@@ -1,4 +1,4 @@
-"""Standalone ECMWF or GFS forecasts, using one shared snow calculation.
+"""Standalone ECMWF, GFS or ICON-EU forecasts, using one shared snow calculation.
 
 West/East zooms crop the very same numerical Alpine fields. The Benelux
 region uses its own DEM. Hybrid's ECMWF copy remains unchanged by settings.
@@ -24,13 +24,16 @@ def parse_areas(value):
 
 
 def run_model(model='ecmwf'):
-    if model not in ('ecmwf','gfs'): raise ValueError(model)
+    if model not in ('ecmwf','gfs','icon_eu'): raise ValueError(model)
     prefix=model.upper()
     spec=importlib.util.spec_from_file_location(model+'_standalone_science',SOURCE)
     if spec is None or spec.loader is None: raise RuntimeError(f'Cannot load {SOURCE}')
     mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
     if model=='gfs':
         from SnowDays_GFS import configure
+        configure(mod)
+    elif model=='icon_eu':
+        from SnowDays_ICON_EU import configure
         configure(mod)
     out=Path(os.environ.get(prefix+'_OUTPUT_DIR',str(mod.OUTPUT_DIR)))
     out.mkdir(parents=True,exist_ok=True)
@@ -43,10 +46,11 @@ def run_model(model='ecmwf'):
     areas=parse_areas(os.environ.get(prefix+'_AREAS',default))
     base_areas=tuple(a for a in ('alps','full') if a in areas or (a=='alps' and any(z.startswith('alps_') for z in areas)))
     mod.AREAS_TO_MAKE=base_areas
-    make_ground=os.environ.get(prefix+'_GROUND_SNOW', '0' if model=='gfs' else '1') != '0'
+    make_ground=os.environ.get(prefix+'_GROUND_SNOW', '0' if model in ('gfs','icon_eu') else '1') != '0'
     mod.GROUND_AREAS=base_areas if make_ground else ()
-    mod.N_DAYS=int(os.environ.get(prefix+'_N_DAYS','7'))
-    if not 1<=mod.N_DAYS<=7: raise ValueError('Number of forecast days must be 1..7')
+    max_days=5 if model=='icon_eu' else 7
+    mod.N_DAYS=int(os.environ.get(prefix+'_N_DAYS',str(max_days)))
+    if not 1<=mod.N_DAYS<=max_days: raise ValueError(f'Number of forecast days must be 1..{max_days}')
     for area in base_areas:
         default_step='0.008' if area=='alps' else '0.012'
         step=float(os.environ.get(prefix+'_GRID_STEP_'+area.upper(),default_step))
@@ -77,7 +81,8 @@ def run_model(model='ecmwf'):
     age=(datetime.now(timezone.utc)-selected_run).total_seconds()/3600
     if age>mod.MAX_RUN_AGE_H: raise RuntimeError(f'{prefix}: latest run is {age:.1f} h old')
     selected_windows=mod.day_windows(selected_run,now)
-    expected=len(areas)*(2*mod.N_DAYS-1+(mod.N_DAYS if make_ground else 0))
+    days=len(selected_windows)
+    expected=len(areas)*(2*days-1+(days if make_ground else 0))
     require_tables=base_areas
     if restore_bundle(model,selected_run,selected_windows,out,expected,require_tables):
         print(f'{prefix} OK: {expected} standalone forecast maps (reused)',flush=True)
@@ -100,7 +105,7 @@ def run_model(model='ecmwf'):
           'forecast_end_utc':(selected_run+timedelta(hours=selected_windows[-1][1])).isoformat(),
           'generated_utc':datetime.now(timezone.utc).isoformat(),
           'model_runs_utc':{prefix:selected_run.isoformat()},'map_count':len(found),'areas':list(areas),
-          'days':mod.N_DAYS,'grid_steps_deg':{a:mod.GRID_STEP['alps' if a.startswith('alps_') else a] for a in areas},
+          'days':days,'grid_steps_deg':{a:mod.GRID_STEP['alps' if a.startswith('alps_') else a] for a in areas},
           'dpi':mod.DPI,'extra_dpi':extra_dpi,'ground_snow':make_ground,'region_extents':{a:REGION_EXTENTS[a] for a in areas}}
     (out/'forecast_metadata.json').write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding='utf-8')
     save_bundle(model,selected_run,selected_windows,out,expected,require_tables)
@@ -109,7 +114,6 @@ def run_model(model='ecmwf'):
 
 def main():
     run_model('ecmwf')
-
 
 if __name__=='__main__':
     main()

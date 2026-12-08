@@ -75,10 +75,10 @@ MID_REGIONS = (
     ("vosges", "Vogezen", ((6.65,47.63),(7.01,47.65),(7.30,47.88),(7.42,48.45),(7.57,48.86),(7.52,49.08),(7.12,49.04),(6.93,48.76),(6.44,48.32),(6.35,47.99))),
     ("black_forest", "Zwarte Woud", ((7.64,47.53),(8.17,47.53),(8.56,47.80),(8.65,48.33),(8.59,48.80),(8.39,49.04),(8.14,48.92),(7.99,48.43),(7.68,48.00))),
 )
-MID_MODELS = {"ecmwf": "ECMWF", "gfs": "GFS"}
+MID_MODELS = {"ecmwf": "ECMWF", "gfs": "GFS", "icon_eu": "ICON-EU"}
 REGION_POLYGONS = {region_id: polygon for region_id, _name, polygon in REGIONS + MID_REGIONS}
-MODEL_LABELS = {"hybrid": "Hybrid", "icon_d2": "ICON-D2", "ecmwf": "ECMWF", "gfs": "GFS"}
-MODEL_MAX_DISPLAY_DAYS = {"hybrid": 3, "icon_d2": 3, "ecmwf": 7, "gfs": 7}
+MODEL_LABELS = {"hybrid": "Hybrid", "icon_d2": "ICON-D2", "ecmwf": "ECMWF", "gfs": "GFS", "icon_eu": "ICON-EU"}
+MODEL_MAX_DISPLAY_DAYS = {"hybrid": 3, "icon_d2": 3, "ecmwf": 7, "gfs": 7, "icon_eu": 5}
 NAME_PATTERN = re.compile(
     r"_(alps|full)_(\d{8})_(\d{2})z_f(\d{3})-(\d{3})", re.I
 )
@@ -225,7 +225,7 @@ def find_matching_dem(shape, xx, yy):
 def _model_from_filename(name: str) -> str | None:
     lower = name.lower()
     for prefix, model in (("hybrid_", "hybrid"), ("ecmwf_", "ecmwf"),
-                          ("icon_d2_", "icon_d2"), ("gfs_", "gfs")):
+                          ("icon_d2_", "icon_d2"), ("gfs_", "gfs"), ("icon_eu_", "icon_eu")):
         if lower.startswith(prefix):
             return model
     return None
@@ -429,6 +429,8 @@ def install_module_capture(namespace):
     raw_label = str(namespace.get('FILE_PREFIX') or namespace.get('MODEL_LABEL') or module).lower()
     if 'hybrid' in raw_label:
         model = 'hybrid'
+    elif 'icon_eu' in raw_label or 'icon-eu' in raw_label:
+        model = 'icon_eu'
     elif 'gfs' in raw_label:
         model = 'gfs'
     elif 'ecmwf' in raw_label:
@@ -985,7 +987,8 @@ HTML_STYLES = r"""
 #alpine-snow-tables #as-choice-hybrid:checked ~ .as-model-hybrid,
 #alpine-snow-tables #as-choice-icon_d2:checked ~ .as-model-icon_d2,
 #alpine-snow-tables #as-choice-ecmwf:checked ~ .as-model-ecmwf,
-#alpine-snow-tables #as-choice-gfs:checked ~ .as-model-gfs {display:block}
+#alpine-snow-tables #as-choice-gfs:checked ~ .as-model-gfs,
+#alpine-snow-tables #as-choice-icon_eu:checked ~ .as-model-icon_eu {display:block}
 #alpine-snow-tables .as-empty {padding:14px 16px;background:#25344b;border:1px solid #485b76;border-radius:10px}
 /* Five independent, native height choices inside each model pane. */
 #alpine-snow-tables .as-height-picker {display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:16px 0 8px}
@@ -1018,7 +1021,7 @@ def render_table_section(summary):
     """
     medium = summary.get('area') == 'full'
     names = MID_MODELS if medium else MODEL_LABELS
-    order = ('ecmwf', 'gfs') if medium else ('hybrid', 'icon_d2', 'ecmwf', 'gfs')
+    order = ('ecmwf', 'gfs', 'icon_eu') if medium else ('hybrid', 'icon_d2', 'ecmwf', 'gfs', 'icon_eu')
     date_list = summary.get("dates") or []
     regions = summary.get("regions") or []
     altitudes = summary.get("altitudes_m") or list(ALTITUDES)
@@ -1066,7 +1069,7 @@ def render_table_section(summary):
                 'kunnen wel gegevens bevatten.</p>'
             )
         else:
-            horizon = 'maximaal 7 kalenderdagen' if model in ('ecmwf','gfs') else '48 uur (maximaal 3 kalenderdagen)'
+            horizon = ('maximaal 7 kalenderdagen' if model in ('ecmwf','gfs') else 'maximaal 5 kalenderdagen (+120 uur)' if model=='icon_eu' else '48 uur (maximaal 3 kalenderdagen)')
             body = (
                 f'<p><strong>{escape(names[model])}</strong> · '
                 f'{len(indices)} kalenderdag(en) · {horizon} · '
@@ -1170,7 +1173,7 @@ def render_table_section(summary):
 
     if medium:
         heading = ('<h2>Sneeuwverwachting middelgebergtes '
-                   '<span class="as-badge">ECMWF en GFS tot 7 dagen</span></h2>'
+                   '<span class="as-badge">ECMWF/GFS tot 7 dagen · ICON-EU tot 5 dagen</span></h2>'
                    '<p>Kies het weermodel en de hoogte. Verwachte verse sneeuw per dag en '
                    'cumulatief, op basis van de bestaande gedownscalede Benelux-kaartvelden. '
                    'Hybrid en ICON-D2 hebben hier geen gepubliceerde volledige gebiedsvoorspelling.</p>')
@@ -1194,7 +1197,7 @@ def render_table_section(summary):
         '<span class="as-badge">ECMWF tot 7 dagen</span></h2>'
         '<p>Kies eerst het weermodel en daarna de hoogte. '
         'Hybrid en ICON-D2 tonen de kalenderdagen die hun 48-uursperiode raken '
-        '(soms 3 dagen); ECMWF tot 7 dagen. '
+        '(soms 3 dagen); ECMWF/GFS tot 7 dagen en ICON-EU tot 5 dagen. '
         'Ranges gebruiken echte numerieke modelvelden met afronding naar het '
         'dichtstbijzijnde veelvoud van 5 cm.</p>'
         '<div class="as-switcher" role="group" aria-label="Kies een weermodel">'
@@ -1266,8 +1269,8 @@ def publish_site(summary, site=SITE, *, mid_summary=None):
         # The runner is patched by enable_alpine_capture.py to use just
         # Hybrid / ECMWF / ICON-D2. Two JavaScript arrays must be extended:
         # one for validating the selected tab and one for toggling panels.
-        existing = "['hybrid','ecmwf','icon_d2','gfs']"
-        updated = "['hybrid','ecmwf','icon_d2','gfs','tables']"
+        existing = "['hybrid','ecmwf','icon_d2','gfs','icon_eu']"
+        updated = "['hybrid','ecmwf','icon_d2','gfs','icon_eu','tables']"
         instances = page.count(existing)
         if instances != 2:
             raise RuntimeError(
@@ -1492,15 +1495,17 @@ def self_test():
 <button id="tab-ecmwf" data-model="ecmwf">ECMWF</button>
 <button id="tab-icon_d2" data-model="icon_d2">ICON-D2</button>
 <button id="tab-gfs" data-model="gfs">GFS</button>
+<button id="tab-icon_eu" data-model="icon_eu">ICON-EU</button>
 </nav>
 <div id="panel-hybrid" class="model-panel">Hybrid Maps</div>
 <div id="panel-ecmwf" class="model-panel" hidden>ECMWF Maps</div>
 <div id="panel-icon_d2" class="model-panel" hidden>ICON-D2 Maps</div>
 <div id="panel-gfs" class="model-panel" hidden>GFS Maps</div>
+<div id="panel-icon_eu" class="model-panel" hidden>ICON-EU Maps</div>
 </main><script>
 function selectModel(model) {
-  if (!['hybrid','ecmwf','icon_d2','gfs'].includes(model)) model='hybrid';
-  for (const key of ['hybrid','ecmwf','icon_d2','gfs']) {
+  if (!['hybrid','ecmwf','icon_d2','gfs','icon_eu'].includes(model)) model='hybrid';
+  for (const key of ['hybrid','ecmwf','icon_d2','gfs','icon_eu']) {
     document.getElementById('panel-'+key).hidden = key !== model;
     document.getElementById('tab-'+key).setAttribute('aria-selected',String(key===model));
   }
@@ -1621,9 +1626,9 @@ def test_middelgebergtes():
             alpine = build_summary(run)
             mid = build_summary(run, area='full')
             assert len(alpine['regions']) == 16 and len(mid['regions']) == 4
-            assert set(mid['model_labels']) == {'ecmwf','gfs'}
+            assert set(mid['model_labels']) == {'ecmwf','gfs','icon_eu'}
             assert mid['altitudes_m'] == list(MID_ALTITUDES)
-            assert mid['models_found'] == {'ecmwf': 2, 'gfs': 2}
+            assert mid['models_found'] == {'ecmwf': 2, 'gfs': 2, 'icon_eu': 0}
             assert alpine['models_found']['ecmwf'] == 2 and alpine['models_found']['gfs'] == 0
             assert mid['data']['ecmwf']['ardennes']['600'][0]['range_cm'] == '1–3'
             assert mid['data']['gfs']['ardennes']['600'][0]['range_cm'] == '1'
@@ -1636,8 +1641,8 @@ def test_middelgebergtes():
             site.mkdir()
             (site/'index.html').write_text(
                 '<html><head></head><body><nav></nav><div id="panel-hybrid"></div>'
-                "<script>const x=['hybrid','ecmwf','icon_d2','gfs'];"
-                "const y=['hybrid','ecmwf','icon_d2','gfs'];</script></body></html>")
+                "<script>const x=['hybrid','ecmwf','icon_d2','gfs','icon_eu'];"
+                "const y=['hybrid','ecmwf','icon_d2','gfs','icon_eu'];</script></body></html>")
             assert publish_site(alpine, site, mid_summary=mid) == 16
             from html.parser import HTMLParser
             class IDs(HTMLParser):

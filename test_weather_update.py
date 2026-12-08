@@ -159,9 +159,9 @@ def test_site():
             html=(site/'index.html').read_text()
             assert 'id="tab-gfs"' in html and 'id="tab-tables"' in html and 'id="as-choice-gfs"' in html
             assert 'value="alps_west"' in html and 'value="alps_east"' in html and 'value="full"' in html
-            assert "['hybrid','ecmwf','icon_d2','gfs','tables']" in html
+            assert "['hybrid','ecmwf','icon_d2','gfs','icon_eu','tables']" in html
             assert 'webcam' not in html.lower()
-            assert len(list((site/'maps').rglob('*.png')))==7
+            assert len(list((site/'maps').rglob('*.png')))==8
             assert json.loads((site/'status.json').read_text())['models']['gfs']['status']=='ok'
             tables.DEM_REGISTRY.clear()
     print('PASS: website, four map regions, GFS, regional tables and camera removal')

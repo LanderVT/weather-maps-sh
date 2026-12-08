@@ -65,9 +65,9 @@ def disable_hybrid_ch2_input() -> None:
 def disable_standalone_ch2_and_tab():
     """The v2 runner already excludes standalone CH2 and includes GFS."""
     source=(ROOT/'run_forecast.py').read_text(encoding='utf-8')
-    if 'MODELS = ("hybrid", "ecmwf", "icon_d2", "gfs")' not in source:
+    if 'MODELS = ("hybrid", "ecmwf", "icon_d2", "gfs", "icon_eu")' not in source:
         raise SystemExit('ERROR: use the updated run_forecast.py with GFS')
-    print('Forecast runner: GFS active; standalone ICON-CH2 disabled',flush=True)
+    print('Forecast runner: GFS and ICON-EU active; standalone ICON-CH2 disabled',flush=True)
 
 
 def eligible(path: Path) -> bool:

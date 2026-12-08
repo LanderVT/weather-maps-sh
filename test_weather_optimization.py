@@ -103,7 +103,7 @@ def test_website_and_rename():
         rename_snow_maps(d,run,0,('alps',),[(0,24)])
         assert not old.exists() and len(cache.map_files(d))==1
         with patch.object(runner,'MAPS',maps),patch.object(runner,'SITE',site): assert runner.make_site()=='ok'
-        assert len(list((site/'maps').rglob('*.png')))==4
+        assert len(list((site/'maps').rglob('*.png')))==5
         assert '.png?v=' in (site/'index.html').read_text()
         print('PASS: actual PNG filenames, ICON-D2 renaming, publishing and HTML')
 

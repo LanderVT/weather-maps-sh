@@ -56,7 +56,7 @@ def configure(mod, *, theme: str | None = None) -> None:
     style.apply_theme(choice)
     model_prefix = getattr(mod, "FILE_PREFIX", "icon_d2")
     style.REGION_TITLE_OVERRIDES = ({"full": "West-Europa"} if model_prefix == "icon_d2" else {})
-    style.BENELUX_LABEL_CAP = 18 if model_prefix in ("ecmwf", "gfs") else 8
+    style.BENELUX_LABEL_CAP = 18 if model_prefix in ("ecmwf", "gfs", "icon_eu") else 8
     style.USE_ESRI_RELIEF = bool(mod.USE_ESRI_RELIEF)
     style.ESRI_ZOOM = mod.ESRI_ZOOM
     style.DPI = mod.DPI
