@@ -65,11 +65,22 @@ REGIONS = (
     ("dolomites", "Dolomieten", ((11.15,46.23),(12.64,46.23),(12.79,46.68),(12.12,46.96),(11.22,46.83))),
     ("julian", "Julische Alpen", ((13.28,46.10),(14.36,46.12),(14.30,46.72),(13.37,46.75))),
 )
-REGION_POLYGONS = {region_id: polygon for region_id, _name, polygon in REGIONS}
+# Approximate physiographic areas (lon, lat), not administrative borders.
+# All are covered by the existing ECMWF/GFS full map, so no extra model data
+# or terrain downloads are required.
+MID_ALTITUDES = (400, 600, 800, 1000, 1200, 1400)
+MID_REGIONS = (
+    ("ardennes", "Ardennen / Hoge Venen", ((4.35,49.67),(4.77,49.60),(5.58,49.69),(6.05,49.91),(6.37,50.30),(6.33,50.61),(5.92,50.66),(5.41,50.42),(4.91,50.24),(4.39,50.10))),
+    ("sauerland", "Sauerland", ((7.55,50.95),(8.06,50.83),(8.64,50.83),(9.05,51.15),(8.89,51.50),(8.29,51.53),(7.68,51.38))),
+    ("vosges", "Vogezen", ((6.65,47.63),(7.01,47.65),(7.30,47.88),(7.42,48.45),(7.57,48.86),(7.52,49.08),(7.12,49.04),(6.93,48.76),(6.44,48.32),(6.35,47.99))),
+    ("black_forest", "Zwarte Woud", ((7.64,47.53),(8.17,47.53),(8.56,47.80),(8.65,48.33),(8.59,48.80),(8.39,49.04),(8.14,48.92),(7.99,48.43),(7.68,48.00))),
+)
+MID_MODELS = {"ecmwf": "ECMWF", "gfs": "GFS"}
+REGION_POLYGONS = {region_id: polygon for region_id, _name, polygon in REGIONS + MID_REGIONS}
 MODEL_LABELS = {"hybrid": "Hybrid", "icon_d2": "ICON-D2", "ecmwf": "ECMWF", "gfs": "GFS"}
 MODEL_MAX_DISPLAY_DAYS = {"hybrid": 3, "icon_d2": 3, "ecmwf": 7, "gfs": 7}
 NAME_PATTERN = re.compile(
-    r"_(?:alps)_(\d{8})_(\d{2})z_f(\d{3})-(\d{3})", re.I
+    r"_(alps|full)_(\d{8})_(\d{2})z_f(\d{3})-(\d{3})", re.I
 )
 DEM_PATTERN = re.compile(
     r"dem_z\d+_([-\d.]+)_([-\d.]+)_([-\d.]+)_([-\d.]+)_([-\d.]+)\.npy$"
@@ -118,7 +129,7 @@ def region_pixel_mask(x, y, region_id, polygon):
         else:
             result &= ~(shared & (x < divide_lon))
 
-    if region_id != "ticino":
+    if region_id != "ticino" and region_id not in {r[0] for r in MID_REGIONS}:
         result &= ~point_inside_polygon(x, y, REGION_POLYGONS["ticino"])
     return result
 
@@ -142,7 +153,7 @@ def _coordinates(x, y, shape):
     if not (np.isfinite(xx).all() and np.isfinite(yy).all()): return None
     if min(np.min(xx), np.min(yy)) < -180 or max(np.max(xx), np.max(yy)) > 180:
         return None
-    if not (4.0 < np.nanmean(xx) < 18.0 and 43.0 < np.nanmean(yy) < 50.0):
+    if not (2.0 < np.nanmean(xx) < 18.0 and 43.0 < np.nanmean(yy) < 54.0):
         return None
     return xx, yy
 
@@ -258,7 +269,7 @@ def capture_figure(fig, output):
     path = Path(str(output))
     name = path.name.lower()
     if (not name.endswith((".png", ".webp")) or "_sneeuwval" not in name or
-            "_alps_" not in name or "cumulatief" in name):
+            ("_alps_" not in name and "_full_" not in name) or "cumulatief" in name):
         return False
     # Direct plot_snowfall hook can run before matplotlib's savefig hook;
     # never recapture or overwrite the same model interval.
@@ -269,6 +280,11 @@ def capture_figure(fig, output):
     if model is None or match is None:
         print("Alpen tabel: onherkend bestandsformaat:", path.name, flush=True)
         return False
+    area = match.group(1).lower()
+    if area == 'full' and model not in MID_MODELS:
+        return False
+    regions = MID_REGIONS if area == 'full' else REGIONS
+    altitudes = MID_ALTITUDES if area == 'full' else ALTITUDES
     selected = select_snow_layer(fig)
     if selected is None:
         print("Alpen tabel: geen bruikbaar numeriek sneeuwveld:", path.name, flush=True)
@@ -283,7 +299,7 @@ def capture_figure(fig, output):
     values = np.where(valid_data, np.maximum(data, 0), np.nan)
     result = {}
     pixel_arrays = {}
-    for region_id, _label, polygon in REGIONS:
+    for region_id, _label, polygon in regions:
         # Limit computation to each region's geographic bounding box first.
         west, east = min(p[0] for p in polygon), max(p[0] for p in polygon)
         south, north = min(p[1] for p in polygon), max(p[1] for p in polygon)
@@ -294,7 +310,7 @@ def capture_figure(fig, output):
         ri, ci = index[0], index[1]
         submask = region_pixel_mask(xx[ri, ci], yy[ri, ci], region_id, polygon)
         region_values = {}
-        for alt in ALTITUDES:
+        for alt in altitudes:
             mask = (submask & np.isfinite(dem[ri, ci]) &
                     valid_data[ri,ci] &
                     (np.abs(dem[ri, ci] - alt) <= ALT_HALF_WIDTH))
@@ -313,7 +329,7 @@ def capture_figure(fig, output):
             pixel_arrays[f"{region_id}_{alt}_cm"] = selected_values.astype(np.float32)
         if region_values:
             result[region_id] = region_values
-    ymd, hh, lead_a, lead_b = match.groups()
+    area, ymd, hh, lead_a, lead_b = match.groups()
     run = datetime.strptime(ymd + hh, "%Y%m%d%H").replace(tzinfo=timezone.utc)
     start = run + timedelta(hours=int(lead_a))
     end = run + timedelta(hours=int(lead_b))
@@ -346,6 +362,7 @@ def capture_figure(fig, output):
         "pixel_file": pixel_file,
         "grid_id": grid_id,
         "model": model,
+        "area": area,
         "run_utc": run.isoformat(),
         "start_utc": start.isoformat(),
         "end_utc": end.isoformat(),
@@ -368,7 +385,9 @@ def capture_numeric_field(data, x, y, area, run, start, end, model):
     This is the reliable source of numbers. It does not modify the source data
     or the original plotting function in any way.
     """
-    if str(area).lower() != 'alps' or model not in MODEL_LABELS:
+    area = str(area).lower()
+    if (area not in ('alps', 'full') or model not in MODEL_LABELS or
+            (area == 'full' and model not in MID_MODELS)):
         return False
     try:
         if not isinstance(run, datetime):
@@ -390,7 +409,7 @@ def capture_numeric_field(data, x, y, area, run, start, end, model):
             'levels': None, 'zorder': 100,
         }])
         filename = (
-            f'{model}_sneeuwval_alps_{run:%Y%m%d_%H}z_'
+            f'{model}_sneeuwval_{area}_{run:%Y%m%d_%H}z_'
             f'f{start:03d}-{end:03d}.png'
         )
         return capture_figure(fake_fig, filename)
@@ -648,7 +667,7 @@ def _round_to_nearest_five(cm):
     return int(5 * math.floor(max(0.0, float(cm)) / 5.0 + 0.5))
 
 
-def _range_text(lo, hi):
+def _range_text(lo, hi, step=5):
     """Display P25-P75 rounded to the nearest 5 cm independently.
 
     Example: P25 = 3.8 cm and P75 = 17 cm becomes 5–15 cm.
@@ -663,7 +682,7 @@ def _range_text(lo, hi):
         return "–"
     if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
         return "–"
-    a, b = _round_to_nearest_five(lo), _round_to_nearest_five(hi)
+    a, b = (int(step * math.floor(max(0.0, v) / step + 0.5)) for v in (lo, hi))
     return str(a) if a == b else f"{a}–{b}"
 
 
@@ -683,7 +702,7 @@ def _pixel_vectors(path: str, key: str):
         return None
 
 
-def _actual_cumulative_range(records, dates, indices, region_id, altitude, partial):
+def _actual_cumulative_range(records, dates, indices, region_id, altitude, partial, step=5):
     """P25/P75 of each pixel's accumulated snowfall in the displayed period.
 
     We take the shortest unique source covering each time interval, in case
@@ -759,7 +778,7 @@ def _actual_cumulative_range(records, dates, indices, region_id, altitude, parti
     low, high = np.percentile(total_cm[good], (25, 75))
     return {
         'available': True,
-        'range_cm': _range_text(float(low), float(high)),
+        'range_cm': _range_text(float(low), float(high), step),
         'low_cm': round(float(low), 1),
         'high_cm': round(float(high), 1),
         'coverage_hours': round(temporal_coverage/3600, 1),
@@ -770,7 +789,7 @@ def _actual_cumulative_range(records, dates, indices, region_id, altitude, parti
     }
 
 
-def _sum_visible_day_ranges(cells, indices):
+def _sum_visible_day_ranges(cells, indices, step=5):
     """Indicative snowfall range across precisely the displayed calendar days.
 
     Source snapshots currently contain regional daily quantiles, not the full
@@ -803,7 +822,7 @@ def _sum_visible_day_ranges(cells, indices):
     partial = any(bool(c.get("partial")) for c in daily)
     return {
         "available": True,
-        "range_cm": _range_text(low, high),
+        "range_cm": _range_text(low, high, step),
         "low_cm": round(low, 1),
         "high_cm": round(high, 1),
         "coverage_hours": round(sum(float(c.get("coverage_hours", 0)) for c in daily), 1),
@@ -813,24 +832,33 @@ def _sum_visible_day_ranges(cells, indices):
     }
 
 
-def build_summary(now_utc: datetime | None = None):
+def build_summary(now_utc: datetime | None = None, *, area="alps"):
     """Build distinct per-model tables for their available forecast dates.
 
     Hybrid and ICON-D2 show up to three touched calendar dates (48h); ECMWF seven.
     The date window starts today, and empty future days are never fabricated.
     ICON-CH2 is never included.
     """
+    if area not in ('alps', 'full'):
+        raise ValueError(f'Unknown table domain: {area}')
+    regions = MID_REGIONS if area == 'full' else REGIONS
+    altitudes = MID_ALTITUDES if area == 'full' else ALTITUDES
+    model_labels = MID_MODELS if area == 'full' else MODEL_LABELS
+    step = 1 if area == 'full' else 5
     now_utc = now_utc or datetime.now(timezone.utc)
     today = now_utc.astimezone(LOCAL_TZ).date()
     # Seven local calendar dates, INCLUDING today. Previous versions silently
     # discarded today's forecasts and capped ECMWF at five days.
     dates = [today + timedelta(days=i) for i in range(7)]
-    by_model = {name: [] for name in MODEL_LABELS}
+    by_model = {name: [] for name in model_labels}
     for file in sorted(CACHE.glob("*.json")) if CACHE.exists() else ():
         try:
             row = json.loads(file.read_text(encoding="utf-8"))
             model = row.get("model")
-            if model in by_model:
+            # Legacy snapshots (without an area) were Alps-only. The
+            # two domains must never share time coverage or statistics.
+            row_area = row.get('area', 'full' if '_full_' in file.name else 'alps')
+            if model in by_model and row_area == area:
                 by_model[model].append(row)
         except (OSError, ValueError):
             continue
@@ -842,13 +870,15 @@ def build_summary(now_utc: datetime | None = None):
     summary = {
         "generated_at_utc": now_utc.isoformat(),
         "dates": [x.isoformat() for x in dates],
-        "altitudes_m": list(ALTITUDES),
-        "regions": [{"id": rid, "name": label} for rid, label, _ in REGIONS],
-        "model_labels": MODEL_LABELS,
+        "area": area,
+        "rounding_cm": step,
+        "altitudes_m": list(altitudes),
+        "regions": [{"id": rid, "name": label} for rid, label, _ in regions],
+        "model_labels": model_labels,
         "model_runs": {m: (v[0]["run_utc"] if v else None) for m, v in by_model.items()},
         "models_found": {m: len(v) for m, v in by_model.items()},
         "method": (
-            "Afzonderlijke modellen (Hybrid, ICON-D2, ECMWF en GFS); geen menging. "
+            "Afzonderlijke modellen; geen menging. "
             "Ruimtelijke 25e–75e percentielen binnen +/-100 m van de aangegeven hoogte. "
             "Overlappende dag- en cumulatieve kaartintervallen worden niet dubbel geteld. "
             "Dagtotalen zijn benaderingen indien modelkaart-intervallen niet met kalenderdagen "
@@ -857,19 +887,19 @@ def build_summary(now_utc: datetime | None = None):
             "de getoonde modelperiode (indien rasterbijlagen beschikbaar zijn), "
             "anders een duidelijk gemarkeerde indicatieve som van dagpercentielen. "
             "Ontbrekende dagcellen geven geen volledig cumulatief totaal. "
-            "Beide grenswaarden zijn afzonderlijk naar het dichtstbijzijnde vijftal cm afgerond. "
-            "Regiogrenzen zijn benaderde Alpenpolygonen."
+            f"Beide grenswaarden zijn afzonderlijk op {step} cm afgerond. "
+            "Regiogrenzen zijn benaderde berggebiedpolygonen."
         ),
         "data": {},
         "available_day_indices": {},
         "totals": {},  # model -> region -> altitude -> total over displayed dates
     }
-    for model in MODEL_LABELS:
+    for model in model_labels:
         model_data = {}
         day_available = set()
-        for region_id, _label, _poly in REGIONS:
+        for region_id, _label, _poly in regions:
             model_data[region_id] = {}
-            for alt in ALTITUDES:
+            for alt in altitudes:
                 cells = []
                 for i, day in enumerate(dates):
                     val = model_daily_stats(by_model[model], day, region_id, alt)
@@ -878,7 +908,7 @@ def build_summary(now_utc: datetime | None = None):
                         continue
                     day_available.add(i)
                     cells.append({
-                        "range_cm": _range_text(val["q25"], val["q75"]),
+                        "range_cm": _range_text(val["q25"], val["q75"], step),
                         "low_cm": round(float(val["q25"]), 1),
                         "high_cm": round(float(val["q75"]), 1),
                         "coverage_hours": val["coverage_hours"],
@@ -902,15 +932,15 @@ def build_summary(now_utc: datetime | None = None):
             indices = []
         summary["available_day_indices"][model] = indices
         totals_for_model = {}
-        for region_id, _label, _poly in REGIONS:
+        for region_id, _label, _poly in regions:
             totals_for_model[region_id] = {}
-            for alt in ALTITUDES:
+            for alt in altitudes:
                 daily = model_data[region_id][str(alt)]
-                fallback = _sum_visible_day_ranges(daily, indices)
+                fallback = _sum_visible_day_ranges(daily, indices, step)
                 if fallback['available']:
                     exact = _actual_cumulative_range(
                         by_model[model], dates, indices, region_id, alt,
-                        bool(fallback.get('partial')))
+                        bool(fallback.get('partial')), step)
                     totals_for_model[region_id][str(alt)] = exact or fallback
                 else:
                     totals_for_model[region_id][str(alt)] = fallback
@@ -986,8 +1016,9 @@ def render_table_section(summary):
     is unavailable, or when only one model supplied usable data.  Three
     choices are *always* visible; missing models explicitly say so.
     """
-    names = MODEL_LABELS
-    order = ("hybrid", "icon_d2", "ecmwf", "gfs")
+    medium = summary.get('area') == 'full'
+    names = MID_MODELS if medium else MODEL_LABELS
+    order = ('ecmwf', 'gfs') if medium else ('hybrid', 'icon_d2', 'ecmwf', 'gfs')
     date_list = summary.get("dates") or []
     regions = summary.get("regions") or []
     altitudes = summary.get("altitudes_m") or list(ALTITUDES)
@@ -1046,7 +1077,8 @@ def render_table_section(summary):
             # Produce all five tables at build time. A second layer of native
             # radio buttons shows only ONE selected altitude at a time.
             height_choices, height_views = [], []
-            default_height = 1500 if 1500 in altitudes else altitudes[0]
+            default_height = (600 if medium else 1500)
+            if default_height not in altitudes: default_height = altitudes[0]
             for altitude in altitudes:
                 height_choices.append(
                     f'<input class="as-height-radio" type="radio" '
@@ -1136,8 +1168,27 @@ def render_table_section(summary):
             f'{body}</div>'
         )
 
+    if medium:
+        heading = ('<h2>Sneeuwverwachting middelgebergtes '
+                   '<span class="as-badge">ECMWF en GFS tot 7 dagen</span></h2>'
+                   '<p>Kies het weermodel en de hoogte. Verwachte verse sneeuw per dag en '
+                   'cumulatief, op basis van de bestaande gedownscalede Benelux-kaartvelden. '
+                   'Hybrid en ICON-D2 hebben hier geen gepubliceerde volledige gebiedsvoorspelling.</p>')
+        foot = ('<p class="as-foot">Ranges: ruimtelijke P25–P75 op de gekozen hoogte (±100 m), '
+                'afgerond op 1 cm. Totaal: P25–P75 van per rastercel opgetelde sneeuwval; '
+                '†: indicatieve som van dagranges. *: gedeeltelijke dag. '
+                '–: onvoldoende geldige rastercellen (minimaal 15 vereist) of ontbrekende data, '
+                'niet 0 cm. Regiogrenzen zijn indicatief; hoge banden kunnen ontbreken '
+                'door de beperkte hoogte van het gebied of de resolutie van het hoogtemodel. '
+                'Dagwaarden over middernacht worden naar tijdsduur verdeeld.</p>')
+        html = ('<section id="mid-snow-tables" aria-label="Sneeuwverwachting middelgebergtes">'
+                '<div class="as-panel">' + heading +
+                '<div class="as-switcher" role="group" aria-label="Kies een weermodel">' +
+                ''.join(choices) + ''.join(views) + '</div>' + foot + '</div></section>')
+        # Independent radio names and IDs: the Alpine controls are unaffected.
+        return html.replace('id="as-', 'id="mid-as-').replace('for="as-', 'for="mid-as-').replace('name="as-', 'name="mid-as-')
     return (
-        '<section id="alpine-snow-tables" aria-label="Sneeuwverwachting per Alpenregio">'
+        '<section id="alpine-snow-tables" aria-label="Sneeuwverwachting per Alpenregio">' 
         '<div class="as-panel">'
         '<h2>❄️ Sneeuwverwachting per Alpenregio '
         '<span class="as-badge">ECMWF tot 7 dagen</span></h2>'
@@ -1189,7 +1240,7 @@ JS_HIDE_CH2 = r"""(() => {
 """
 
 
-def publish_site(summary, site=SITE):
+def publish_site(summary, site=SITE, *, mid_summary=None):
     """Publish snow tables in their own fifth TOP-LEVEL website tab.
 
     The three existing main tabs are for maps only. This function modifies
@@ -1201,6 +1252,9 @@ def publish_site(summary, site=SITE):
     site.mkdir(parents=True, exist_ok=True)
     (site / "regional_snowfall.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    if mid_summary is not None:
+        (site / "regional_snowfall_middelgebergtes.json").write_text(
+            json.dumps(mid_summary, ensure_ascii=False, indent=2), encoding="utf-8")
     (site / "hide_icon_ch2.js").write_text(JS_HIDE_CH2, encoding="utf-8")
 
     index = site / "index.html"
@@ -1235,10 +1289,16 @@ def publish_site(summary, site=SITE):
             'aria-controls="panel-tables" aria-selected="false" '
             'data-model="tables">❄️ Sneeuwtabellen</button>'
         )
+        table_sections = render_table_section(summary)
+        if mid_summary is not None:
+            table_sections = ('<nav aria-label="Kies berggebied" style="display:flex;gap:16px;flex-wrap:wrap;padding:8px 16px">'
+                              '<button type="button" class="tab" onclick="document.getElementById(\'alpine-snow-tables\').scrollIntoView({block:\'start\'})">Alpen</button>'
+                              '<button type="button" class="tab" onclick="document.getElementById(\'mid-snow-tables\').scrollIntoView({block:\'start\'})">Middelgebergtes</button>'
+                              '</nav>' + table_sections + render_table_section(mid_summary))
         panel = (
             '<div id="panel-tables" class="snow-table-panel" role="tabpanel" '
             'aria-labelledby="tab-tables" hidden>\n'
-            + render_table_section(summary) + '\n</div>\n'
+            + table_sections + '\n</div>\n'
         )
         # Important: no tables under individual map panels.
         page = page.replace('</nav>', button + '\n</nav>\n' + panel, 1)
@@ -1247,6 +1307,13 @@ def publish_site(summary, site=SITE):
         # Hidden must override any author styles; the old page's stale-map
         # check targets .model-panel, so exclude this dedicated data panel.
         css = HTML_STYLES + '\n<style>#panel-tables[hidden]{display:none!important}</style>\n'
+        if mid_summary is not None:
+            # Reuse the same visual style but scope all selectors and controls.
+            mid_css = HTML_STYLES.replace('#alpine-snow-tables', '#mid-snow-tables').replace('#as-', '#mid-as-')
+            mid_selectors = "\n".join(
+                f'#mid-snow-tables #mid-as-height-{model}-{alt}:checked ~ .as-height-view-{model}-{alt}{{display:block}}'
+                for model in MID_MODELS for alt in MID_ALTITUDES)
+            css += mid_css.replace('</style>', mid_selectors + '\n</style>')
         if '</head>' in page:
             page = page.replace('</head>', css + '</head>', 1)
         else:
@@ -1282,7 +1349,9 @@ def main():
     if args.command == "self-test":
         self_test()
         return
-    summary = build_summary()
+    now = datetime.now(timezone.utc)
+    summary = build_summary(now)
+    mid_summary = build_summary(now, area="full")
     available = summary["available_day_indices"]
     print("Alpen-tabellen: numerieke velden per model:", summary["models_found"], flush=True)
     print("Alpen-tabellen: beschikbare dagen per model:",
@@ -1300,13 +1369,16 @@ def main():
             if cell.get("available")
         ), None)
         print(f"Alpen-tabellen: voorbeeld {model}: {example}", flush=True)
-    if not any(available.values()):
+    if not any(available.values()) and not any(mid_summary["available_day_indices"].values()):
         raise SystemExit(
             'ERROR: geen enkele beschikbare dag met echte sneeuwvelden! '
             'De website wordt niet overschreven met lege tabellen. '
             'Controleer de regels die beginnen met "Alpen tabel:" in de model-log.'
         )
-    nr = publish_site(summary)
+    nr = publish_site(summary, mid_summary=mid_summary)
+    print('Middelgebergtes: beschikbare dagen per model:',
+          {m: [mid_summary['dates'][i] for i in indices]
+           for m, indices in mid_summary['available_day_indices'].items()}, flush=True)
     print(f"Alpen-tabellen: {nr} regio's; modellen met gegevens: "
           + ", ".join(m for m, dates in available.items() if dates), flush=True)
 
@@ -1486,7 +1558,113 @@ function selectModel(model) {
         DEM_REGISTRY.clear()
     print('Alpen-tabellen: echte cumulatieve raster-P25-P75 en zondag getest')
     print('Alpen-tabellen: dag- en totaalranges afgerond op dichtstbijzijnde 5 cm OK')
-    print('Alpen-tabellen self-test OK')
+    test_middelgebergtes()
+    print('Alpen- en middelgebergte-tabellen self-test OK')
+
+
+def test_middelgebergtes():
+    """Offline regression: full DEM capture, 1-cm precision, isolated tables,
+    correct pixelwise period sums and complete area-aware bundle inputs."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    from weather_regions import RESORTS, REGION_EXTENTS
+    from weather_cache import _validate_snapshots
+    global CACHE
+    markers = {name: (lon, lat) for name, lon, lat in RESORTS['full']}
+    assert 'Botrange' in markers and 'Ovifat' not in markers
+    for rid, marker in [('ardennes', 'Botrange'), ('ardennes', 'Baraque de Fraiture'),
+                        ('sauerland', 'Winterberg'), ('vosges', 'La Bresse'),
+                        ('black_forest', 'Feldberg')]:
+        lon, lat = markers[marker]
+        assert region_pixel_mask(np.array([lon]), np.array([lat]), rid, REGION_POLYGONS[rid])[0], marker
+    assert _range_text(0.6, 2.4, 1) == '1–2'
+    assert _range_text(0.6, 2.4) == '0'
+    with TemporaryDirectory() as td:
+        old_cache = CACHE
+        CACHE = Path(td) / 'snapshots'
+        DEM_REGISTRY.clear()
+        try:
+            w, e, s, n = REGION_EXTENTS['full']
+            lon, lat = np.linspace(w, e, 301), np.linspace(s, n, 272)
+            X, Y = np.meshgrid(lon, lat)
+            dem = np.full(X.shape, 600., dtype=np.float32)
+            run = datetime(2026, 11, 20, 23, tzinfo=timezone.utc)
+            windows = [(0,24), (24,48)]
+            # Test the real capture wrapper, not a reconstructed PNG or a
+            # direct mock of its snapshot output. A rain value of 0.0 is valid.
+            ns = {'__file__': 'SnowDays_ECMWF.py', 'FILE_PREFIX': 'ecmwf',
+                  'load_dem': lambda: (lon, lat, dem),
+                  'plot_snowfall': lambda data,x,y,extent,area,run,start,end,rain=None,total=False: None}
+            install_module_capture(ns)
+            ns['load_dem']()
+            first = np.where(X < 5.5, 1., 3.).astype(np.float32)
+            ns['plot_snowfall'](first,lon,lat,(w,e,s,n),'full',run,0,24,0.)
+            ns['plot_snowfall'](4.-first,lon,lat,(w,e,s,n),'full',run,24,48,0.)
+            # Ground snow and cumulative maps must not become daily snapshots.
+            ns['plot_snowfall'](first,lon,lat,(w,e,s,n),'full',run,0,48,None)
+            ns['plot_snowfall'](first,lon,lat,(w,e,s,n),'full',run,0,48,0.,True)
+            for a,b in windows:
+                assert capture_numeric_field(np.full(X.shape, 0.8),lon,lat,'full',run,a,b,'gfs')
+            assert not capture_numeric_field(first,lon,lat,'full',run,0,24,'hybrid')
+            assert not capture_numeric_field(first,lon,lat,'alps_west',run,0,24,'ecmwf')
+            assert len(list(CACHE.glob('*.json'))) == 4
+            assert _validate_snapshots(CACHE,'ecmwf',run,windows,('full',))
+            assert not _validate_snapshots(CACHE,'ecmwf',run,windows,('alps','full'))
+            # Add two Alpine snapshots with the same run and day windows.
+            # The two geographic series must remain independent.
+            ax, ay = np.linspace(5.,16.8,295),np.linspace(43.6,49.,135)
+            az = np.full((len(ay),len(ax)),1500.)
+            assert register_dem(ax,ay,az)
+            for a,b in windows:
+                assert capture_numeric_field(np.full(az.shape, 20.),ax,ay,'alps',run,a,b,'ecmwf')
+            assert _validate_snapshots(CACHE,'ecmwf',run,windows,('alps','full'))
+            alpine = build_summary(run)
+            mid = build_summary(run, area='full')
+            assert len(alpine['regions']) == 16 and len(mid['regions']) == 4
+            assert set(mid['model_labels']) == {'ecmwf','gfs'}
+            assert mid['altitudes_m'] == list(MID_ALTITUDES)
+            assert mid['models_found'] == {'ecmwf': 2, 'gfs': 2}
+            assert alpine['models_found']['ecmwf'] == 2 and alpine['models_found']['gfs'] == 0
+            assert mid['data']['ecmwf']['ardennes']['600'][0]['range_cm'] == '1–3'
+            assert mid['data']['gfs']['ardennes']['600'][0]['range_cm'] == '1'
+            assert not mid['data']['ecmwf']['ardennes']['1400'][0]['available']
+            total = mid['totals']['ecmwf']['ardennes']['600']
+            assert total['range_cm'] == '4' and total['method'] == 'p25_p75_of_pixelwise_cumulative_snow', total
+            assert mid['totals']['gfs']['ardennes']['600']['range_cm'] == '2'
+            assert alpine['totals']['ecmwf']['dolomites']['1500']['range_cm'] == '40'
+            site = Path(td) / 'site'
+            site.mkdir()
+            (site/'index.html').write_text(
+                '<html><head></head><body><nav></nav><div id="panel-hybrid"></div>'
+                "<script>const x=['hybrid','ecmwf','icon_d2','gfs'];"
+                "const y=['hybrid','ecmwf','icon_d2','gfs'];</script></body></html>")
+            assert publish_site(alpine, site, mid_summary=mid) == 16
+            from html.parser import HTMLParser
+            class IDs(HTMLParser):
+                def __init__(self): super().__init__(); self.ids=[]
+                def handle_starttag(self,tag,attrs):
+                    value=dict(attrs).get('id')
+                    if value: self.ids.append(value)
+            page = (site/'index.html').read_text()
+            parser = IDs(); parser.feed(page)
+            assert len(parser.ids) == len(set(parser.ids))
+            assert 'id="mid-snow-tables"' in page and 'id="alpine-snow-tables"' in page
+            assert 'id="mid-as-choice-gfs"' in page and 'id="mid-as-choice-hybrid"' not in page
+            assert '#mid-as-height-gfs-1400:checked ~ .as-height-view-gfs-1400' in page
+            assert 'id="mid-as-height-ecmwf-600" value="600" checked' in page
+            assert 'name="mid-as-active-model"' in page and 'name="as-active-model"' in page
+            assert json.loads((site/'regional_snowfall_middelgebergtes.json').read_text()) == mid
+            assert json.loads((site/'regional_snowfall.json').read_text()) == alpine
+            assert publish_site(alpine,site,mid_summary=mid)==16
+            assert (site/'index.html').read_text().count('id="mid-snow-tables"')==1
+            # Lose a full-domain snapshot: Alpine data alone cannot validate
+            # the complete cached forecast bundle.
+            next(CACHE.glob('ecmwf_sneeuwval_full_*.json')).unlink()
+            assert not _validate_snapshots(CACHE,'ecmwf',run,windows,('alps','full'))
+        finally:
+            CACHE = old_cache
+            DEM_REGISTRY.clear()
+    print('Middelgebergtes: four regions, independent model/height controls, exact cumulative totals, 1 cm rounding, Botrange and complete cache inputs OK')
 
 
 if __name__ == "__main__":

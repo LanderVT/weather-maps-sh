@@ -78,7 +78,7 @@ def run_model(model='ecmwf'):
     if age>mod.MAX_RUN_AGE_H: raise RuntimeError(f'{prefix}: latest run is {age:.1f} h old')
     selected_windows=mod.day_windows(selected_run,now)
     expected=len(areas)*(2*mod.N_DAYS-1+(mod.N_DAYS if make_ground else 0))
-    require_tables='alps' in base_areas
+    require_tables=base_areas
     if restore_bundle(model,selected_run,selected_windows,out,expected,require_tables):
         print(f'{prefix} OK: {expected} standalone forecast maps (reused)',flush=True)
         return
@@ -86,7 +86,7 @@ def run_model(model='ecmwf'):
     mod.newest_run=lambda session,last_lead: selected_run
     mod.day_windows=lambda run,now: selected_windows
     # Explicit capture after the style adapter replaces the plotting functions.
-    # Only numerical 'alps' daily fields enter the regional tables, including GFS.
+    # Capture the original numerical daily fields of both base areas, not zooms.
     try:
         from alpine_snow_tables import install_module_capture
         install_module_capture(mod.__dict__)

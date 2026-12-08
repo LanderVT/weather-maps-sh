@@ -150,16 +150,24 @@ def _bundle_path(model):
 def _validate_snapshots(folder, model, run, windows, require):
     """A cache hit must restore the numerical table inputs, not just images."""
     rows = set()
+    by_area = set()
     for p in snapshot_files(model, folder):
         if p.suffix != '.json': continue
         row = json.loads(p.read_text())
         if row.get('model') != model or row.get('run_utc') != run.isoformat(): return False
         interval = (datetime.fromisoformat(row['start_utc']), datetime.fromisoformat(row['end_utc']))
         rows.add(interval)
+        area = row.get('area', 'full' if '_full_' in p.name else 'alps')
+        by_area.add((area, *interval))
         pixel_file = row.get('pixel_file')
         if not row.get('statistics') or not pixel_file or Path(pixel_file).name != pixel_file or not (folder/pixel_file).is_file():
             return False
     required = {(run+timedelta(hours=a),run+timedelta(hours=b)) for a,b in windows}
+    # Standalone ECMWF/GFS require separate daily numeric snapshots of EVERY
+    # calculated base domain. One complete Alpine series cannot substitute for
+    # a missing middle-mountain series. Keep old bool API for other callers.
+    if isinstance(require, (tuple, list, set)):
+        return by_area == {(area, *interval) for area in require for interval in required}
     return rows == required if require else rows.issubset(required)
 
 

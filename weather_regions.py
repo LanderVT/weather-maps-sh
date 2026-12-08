@@ -1,6 +1,6 @@
 """Shared names and map extents (west, east, south, north), lon/lat."""
 REGION_NAMES = {
-    'alps':'Alpen', 'full':'Benelux / Vogezen / Sauerland',
+    'alps':'Alpen', 'full':'Benelux / Vogezen / Sauerland / Zwarte Woud',
     'alps_west':'Westelijke Alpen', 'alps_east':'Oostelijke Alpen',
 }
 REGION_EXTENTS = {
@@ -9,8 +9,8 @@ REGION_EXTENTS = {
 }
 # Geographic village/valley locations, not the centroid of a ski area.
 RESORTS = {
-    'full': [('Winterberg',8.53,51.20),('Willingen',8.61,51.30),
-             ('Baraque de Fraiture',5.73,50.25),('Ovifat',6.11,50.46),
+    'full': [('Botrange',6.09255,50.50158),('Winterberg',8.53,51.20),('Willingen',8.61,51.30),
+             ('Baraque de Fraiture',5.73,50.25),
              ('La Bresse',6.88,48.00),('Gérardmer',6.88,48.07),('Feldberg',8.00,47.86)],
     'alps_west': [('Chamonix',6.87,45.92),('Val Thorens',6.58,45.30),
                   ('Tignes',6.91,45.47),('Alpe d’Huez',6.07,45.09),
