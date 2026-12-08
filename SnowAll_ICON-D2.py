@@ -60,6 +60,11 @@ FORECAST_HOURS = range(0, 49, 6)
 # Standalone default: beide gebieden. Cloud runner may select Alps only.
 AREAS_TO_MAKE = ("full", "alps")
 
+# Optional provider set by the standalone wrapper; direct script unchanged.
+DOWNSCALED_SNOW_PROVIDER = None
+DOWNSCALED_SNOW_RENDERER = None
+SNOW_METHOD = "native_snowfall"
+
 # Bovengrens van het gewenste venster. De werkelijke extent wordt
 # automatisch beperkt tot een rechthoek met geldige ICON-D2-punten.
 AREA_LIMITS = {
@@ -1528,40 +1533,52 @@ def main():
         windows = local_day_windows(run, snow_start)
         snow_steps = sorted({edge for window in windows for edge in window})
 
-        print(f"\n--- Verse sneeuw laden: lokale dagvensters {windows} vanaf +{snow_start} h ---")
-        gsp_fields = {}
-        con_fields = {}
+        global SNOW_METHOD
+        SNOW_METHOD = "native_snowfall"
+        prepared_snow = None
+        if DOWNSCALED_SNOW_PROVIDER is not None and tuple(AREAS_TO_MAKE) == ("alps",):
+            try:
+                prepared_snow = DOWNSCALED_SNOW_PROVIDER(session, run, windows)
+                snow_maps = prepared_snow[-1]
+                SNOW_METHOD = "dem_downscaled"
+            except Exception as exc:
+                print(f"::warning::ICON-D2 DEM downscaling unavailable ({type(exc).__name__}: {exc}); using native DWD snowfall.", flush=True)
+                prepared_snow = None
+        if prepared_snow is None:
+            print(f"\n--- Verse sneeuw laden: lokale dagvensters {windows} vanaf +{snow_start} h ---")
+            gsp_fields = {}
+            con_fields = {}
 
-        for step in snow_steps:
-            gsp = cumulative_snow_at(session, run, step, "snow_gsp")
-            if gsp is None:
-                raise RuntimeError(f"SNOW_GSP cumulative data not available at +{step} h")
-            assert_same_grid((x, y), gsp, "SNOW_GSP")
-            gsp_fields[step] = gsp[2]
+            for step in snow_steps:
+                gsp = cumulative_snow_at(session, run, step, "snow_gsp")
+                if gsp is None:
+                    raise RuntimeError(f"SNOW_GSP cumulative data not available at +{step} h")
+                assert_same_grid((x, y), gsp, "SNOW_GSP")
+                gsp_fields[step] = gsp[2]
 
-            con = cumulative_snow_at(session, run, step, "snow_con")
-            if con is not None:
-                assert_same_grid((x, y), con, "SNOW_CON")
-                con_fields[step] = con[2]
+                con = cumulative_snow_at(session, run, step, "snow_con")
+                if con is not None:
+                    assert_same_grid((x, y), con, "SNOW_CON")
+                    con_fields[step] = con[2]
 
-        if len(con_fields) != len(snow_steps):
-            print("SNOW_CON not complete: using SNOW_GSP for every period")
-            snowfall_cumulative = gsp_fields
-        else:
-            snowfall_cumulative = {
-                step: gsp_fields[step] + con_fields[step]
-                for step in snow_steps
-            }
+            if len(con_fields) != len(snow_steps):
+                print("SNOW_CON not complete: using SNOW_GSP for every period")
+                snowfall_cumulative = gsp_fields
+            else:
+                snowfall_cumulative = {
+                    step: gsp_fields[step] + con_fields[step]
+                    for step in snow_steps
+                }
 
-        snow_maps = []
-        for i, (start, end) in enumerate(windows, 1):
-            snow = np.maximum(snowfall_cumulative[end] - snowfall_cumulative[start], 0.0)
-            snow_maps.append((f"dag{i:02d}", start, end, snow * SNOW_CM_PER_KGM2))
+            snow_maps = []
+            for i, (start, end) in enumerate(windows, 1):
+                snow = np.maximum(snowfall_cumulative[end] - snowfall_cumulative[start], 0.0)
+                snow_maps.append((f"dag{i:02d}", start, end, snow * SNOW_CM_PER_KGM2))
 
-        snow_total = np.maximum(
-            snowfall_cumulative[48] - snowfall_cumulative[snow_start], 0.0
-        ) * SNOW_CM_PER_KGM2
-        snow_maps.append(("cumulatief", snow_start, 48, snow_total))
+            snow_total = np.maximum(
+                snowfall_cumulative[48] - snowfall_cumulative[snow_start], 0.0
+            ) * SNOW_CM_PER_KGM2
+            snow_maps.append(("cumulatief", snow_start, 48, snow_total))
 
         print(
             "\n--- Kaartuitsnedes bepalen ---"
@@ -1626,11 +1643,14 @@ def main():
 
                 try:
 
-                    plot_snowfall(
-                        snowfall,
-                        x, y, extent, area,
-                        run, name, start, end
-                    )
+                    if prepared_snow is not None:
+                        DOWNSCALED_SNOW_RENDERER(prepared_snow, area, run, name, start, end, snowfall, extent)
+                    else:
+                        plot_snowfall(
+                            snowfall,
+                            x, y, extent, area,
+                            run, name, start, end
+                        )
 
                     count += 1
 

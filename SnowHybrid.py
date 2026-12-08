@@ -61,6 +61,7 @@ matplotlib.use("Agg")
 import numpy as np
 
 import requests
+from weather_cache import map_files
 
 # ============================================================
 
@@ -400,9 +401,19 @@ def day_windows(t0, t_end):
 
 # ============================================================
 
+def parse_hybrid_areas(value):
+    areas=tuple(a.strip().lower() for a in value.split(',') if a.strip())
+    allowed=('alps','alps_west','alps_east')
+    if not areas or 'alps' not in areas or len(set(areas))!=len(areas) or any(a not in allowed for a in areas):
+        raise ValueError('HYBRID_AREAS must contain alps, optionally alps_west and alps_east')
+    return areas
+
+
 def main():
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    if map_files(OUTPUT_DIR):
+        raise RuntimeError('Hybrid output folder is not empty at start')
     now = datetime.now(timezone.utc)
 
     t0 = now.replace(minute=0, second=0, microsecond=0)
@@ -456,6 +467,12 @@ def main():
         lib.DPI = int(cloud_dpi)
         print(f"Cloud image DPI: {lib.DPI}")
 
+    render_areas = parse_hybrid_areas(os.environ.get('HYBRID_AREAS','alps,alps_west,alps_east'))
+    extra_dpi = int(os.environ.get('HYBRID_EXTRA_DPI','150'))
+    if not 80 <= extra_dpi <= 400:
+        raise ValueError('HYBRID_EXTRA_DPI must be 80..400')
+    print(f'Hybrid-regions: {render_areas}, zoom DPI={extra_dpi}',flush=True)
+
     # The six original scripts require a logo image for every map.
     # For a GitHub runner, the wrapper prepares it in the temporary HOME.
     fallback_logo = Path.home() / "logo-sneeuwhoogte.png"
@@ -480,7 +497,7 @@ def main():
         # UI ONLY: use the same dark map layout as the supplied ICON-D2 design.
         # The six models, mass calculations and weather fields are untouched.
         from snow_dark_adapter import install_snowdays
-        style_terrain = install_snowdays(lib)
+        style_terrain = install_snowdays(lib, render_areas=render_areas, extra_dpi=extra_dpi)
         style_terrain(xf, yf, dem)
 
         shape = dem.shape
@@ -761,13 +778,22 @@ def main():
     if count < len(maps):
 
         raise RuntimeError(f"Expected {len(maps)} primary snowfall maps, but only {count} were created")
+    generated_maps = len(map_files(OUTPUT_DIR))
+    expected_maps = len(maps)*len(render_areas)
+    if generated_maps != expected_maps:
+        raise RuntimeError(f'Hybrid generated {generated_maps}/{expected_maps} maps')
+    print(f'Hybrid OK: {generated_maps} maps across {len(render_areas)} regions',flush=True)
     import json
     metadata = {
         "forecast_start_utc": t0.isoformat(),
         "forecast_end_utc": t_end.isoformat(),
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "model_runs_utc": {n: stream.run.isoformat() for n, stream in streams.items()},
-        "map_count": count,
+        "map_count": generated_maps,
+        "areas": list(render_areas),
+        "days": len(windows),
+        "dpi": lib.DPI,
+        "extra_dpi": extra_dpi,
         "grid_step_deg": requested_step or "0.004",
     }
     (OUTPUT_DIR / "forecast_metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")

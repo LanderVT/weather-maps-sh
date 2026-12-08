@@ -127,6 +127,75 @@ def test_projected_relief():
     assert calls==[source,plate]
     print('PASS: projected relief fast path reuses the first projection')
 
+def test_icon_detail_windows():
+    from icon_d2_snow_detail import aggregate_windows
+    x=np.array([7.,8.]); y=np.array([46.,47.]); land=np.array([[True,False],[True,True]])
+    snow=np.array([[3.,0.],[6.,9.]])
+    def inputs():
+        for a,b in [(0,3),(3,6),(6,9),(9,12)]:
+            yield dict(a=a,b=b,xf=x,yf=y,land=land,snow_cm=snow)
+    windows=[(1,5),(5,12)]
+    xx,yy,valid,daily,total=aggregate_windows(inputs(),windows,3)
+    assert np.array_equal(xx,x) and np.array_equal(yy,y) and np.array_equal(valid,land)
+    assert np.allclose(daily[0][land],snow[land]*4/3)
+    assert np.allclose(daily[1][land],snow[land]*7/3)
+    assert np.allclose(total[land],snow[land]*11/3)
+    assert np.isnan(total[~land]).all() and np.isnan(daily[0][~land]).all()
+    for bad in (list(inputs())[:-1], list(inputs())[1:], [*list(inputs())[:1],*list(inputs())[2:]]):
+        try: aggregate_windows(bad,windows,3)
+        except (RuntimeError,ValueError): pass
+        else: raise AssertionError('Incomplete ICON-D2 series accepted')
+    print('PASS: ICON-D2 DEM daily/cumulative snow and fractional 3h boundary handling; invalid series rejected')
+
+
+def test_icon_detail_main():
+    # Exercise the actual SnowAll main's DEM and native fallback branches
+    # with synthetic data. No cartography, external files, or model server.
+    tree=ast.parse((ROOT/'SnowAll_ICON-D2.py').read_text())
+    node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='main')
+    run=datetime(2026,12,7,12,tzinfo=timezone.utc)
+    x=np.array([5.,6.]); y=np.array([46.,47.]); native=np.ones((2,2))*100
+    fine=np.array([[1.,7.],[11.,3.]])
+    windows=[(1,23),(23,48)]
+    detailed_maps=[('dag01',1,23,fine),('dag02',23,48,fine*2),('cumulatief',1,48,fine*3)]
+    class Session:
+        headers={}
+        def __enter__(self): return self
+        def __exit__(self,*args): pass
+    for fallback in (False,True):
+        detailed=[]; old=[]; native_loads=[]; altitude=[]
+        def provider(*args):
+            if fallback: raise RuntimeError('synthetic unavailable data')
+            return (None,x,y,native,detailed_maps)
+        def load_snow(session,run,step,par):
+            native_loads.append((step,par))
+            return x,y,np.ones((2,2))*step,'kg/m2'
+        ns={'np':np,'requests':types.SimpleNamespace(Session=Session),'AREAS_TO_MAKE':('alps',),'FORECAST_HOURS':range(0,49,6),'SNOW_CM_PER_KGM2':1.,'OUTPUT_DIR':'synthetic',
+            'DOWNSCALED_SNOW_PROVIDER':provider,'DOWNSCALED_SNOW_RENDERER':lambda *a:detailed.append(a),
+            'newest_common_run':lambda *a:run,'load_field':lambda *a:(x,y,native,'m'),'assert_same_grid':lambda *a:None,'load_hsurf':lambda *a:(x,y,native,'m'),
+            'current_lead':lambda *a:1,'local_day_windows':lambda *a:windows,'determine_extent':lambda *a:(5,6,46,47),
+            'cumulative_snow_at':load_snow,'plot_altitude':lambda *a:altitude.append(a),'plot_snowfall':lambda *a:old.append(a)}
+        exec(compile(ast.Module(body=[node],type_ignores=[]),'science','exec'),ns)
+        ns['main']()
+        assert len(altitude)==18
+        if fallback:
+            assert ns['SNOW_METHOD']=='native_snowfall' and len(old)==3 and not detailed and len(native_loads)==6
+        else:
+            assert ns['SNOW_METHOD']=='dem_downscaled' and len(detailed)==3 and not old and not native_loads
+            assert np.array_equal(detailed[2][6],fine*3)
+    print('PASS: actual standalone ICON-D2 DEM path and native fallback, unchanged altitude products')
+
+
+def test_hybrid_regions():
+    from SnowHybrid import parse_hybrid_areas
+    assert parse_hybrid_areas('alps,alps_west,alps_east')==('alps','alps_west','alps_east')
+    for bad in ('full','alps,full','alps,alps','alps_west',''):
+        try: parse_hybrid_areas(bad)
+        except ValueError: pass
+        else: raise AssertionError('Unsupported Hybrid region accepted')
+    print('PASS: Hybrid regional settings keep the common Alpine computation grid')
+
+
 if __name__=='__main__':
-    for fn in (test_render_cache,test_bundle,test_no_ground,test_website_and_rename,test_projected_relief): fn()
+    for fn in (test_render_cache,test_bundle,test_no_ground,test_website_and_rename,test_projected_relief,test_icon_detail_windows,test_icon_detail_main,test_hybrid_regions): fn()
     print('All optimization tests passed.')

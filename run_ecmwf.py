@@ -38,9 +38,8 @@ def run_model(model='ecmwf'):
     mod.OUTPUT_DIR=out
     mod.MAX_RUN_AGE_H=float(os.environ.get(prefix+'_MAX_RUN_AGE_H','24'))
     if not 1<=mod.MAX_RUN_AGE_H<=48: raise ValueError('Maximum run age must be 1..48h')
-    # ECMWF has four regional views. GFS defaults to the entire Alps; all
-    # four views can be enabled via GFS_AREAS without editing the code.
-    default='alps,full,alps_west,alps_east' if model=='ecmwf' else 'alps'
+    # Same four views for GFS and ECMWF. Existing ground-snow settings unchanged.
+    default='alps,full,alps_west,alps_east'
     areas=parse_areas(os.environ.get(prefix+'_AREAS',default))
     base_areas=tuple(a for a in ('alps','full') if a in areas or (a=='alps' and any(z.startswith('alps_') for z in areas)))
     mod.AREAS_TO_MAKE=base_areas

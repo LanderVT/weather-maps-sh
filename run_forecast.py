@@ -32,6 +32,7 @@ SOURCES = (
     "SnowAll_ICON-D2.py", "run_icon_d2.py", "icon_d2_temperature.py",
     "SnowDays_GFS.py", "run_gfs.py", "dwd_icon_native.py",
     "weather_regions.py", "map_style_reference.py", "snow_dark_adapter.py",
+    "icon_d2_snow_detail.py",
     "alpine_snow_tables.py", "enable_alpine_capture.py", "weather_cache.py",
 )
 MODELS = ("hybrid", "ecmwf", "icon_d2", "gfs")
@@ -217,6 +218,8 @@ def make_site(errors: dict[str, str] | None = None) -> str:
             "areas": meta.get("areas", ["alps"]),
             "days": meta.get("days"),
             "generated_utc": meta.get("generated_utc"),
+            "snow_method": meta.get("snow_method"),
+            "snow_grid_step_deg": meta.get("snow_grid_step_deg"),
         }
     (SITE / "status.json").write_text(json.dumps(status, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -269,6 +272,11 @@ def make_site(errors: dict[str, str] | None = None) -> str:
                 regions = ", ".join(REGION_NAMES.get(a,a) for a in meta.get("areas", []))
                 intro = (f"ICON-D2 · 48 uur · {regions} · {len(result['images'])} kaarten "
                          f"· sneeuw- en vorstgrens om de 6 uur")
+                method=meta.get('snow_method')
+                if method=='dem_downscaled':
+                    intro += " · sneeuwval met DEM-downscaling"
+                elif method=='native_snowfall':
+                    intro += " · sneeuwval uit het DWD-modelveld"
             else:
                 intro = MODEL_NAMES[model]
             generated = escape(str(meta.get('generated_utc','')).replace('T',' ')[:16])

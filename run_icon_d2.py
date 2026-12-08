@@ -91,6 +91,15 @@ def main() -> None:
     from snow_dark_adapter import install_icon_d2
     install_icon_d2(mod)
 
+    # Snowfall only: use the same physical downscaling as Hybrid's ICON-D2
+    # input. If upstream fields are unavailable, SnowAll falls back to native
+    # DWD snowfall (with the original table-capture path).
+    if os.environ.get('ICON_D2_DEM_DOWNSCALE','1') != '0' and areas == ('alps',):
+        from icon_d2_snow_detail import prepare, render
+        grid_step = mod.SNOW_INTERP_STEP['alps']
+        mod.DOWNSCALED_SNOW_PROVIDER = lambda session, run, windows: prepare(session, run, windows, out, grid_step, dpi)
+        mod.DOWNSCALED_SNOW_RENDERER = render
+
     selected_run = None
     selected_start = None
     recorded_extents = {}
@@ -179,12 +188,14 @@ def main() -> None:
         "temperature_map_count": temperature_count,
         "temperature_method": "T850/T700 linearly interpolated in FI-derived height (approximate)",
         "snow_intervals": "Belgian calendar days, cumulative to run +48h",
+        "snow_method": mod.SNOW_METHOD,
+        "snow_grid_step_deg": mod.SNOW_INTERP_STEP["alps"] if mod.SNOW_METHOD == "dem_downscaled" else None,
         "dpi": dpi,
     }
     (out / "forecast_metadata.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    print(f"ICON-D2 OK: {len(found)} maps; forecast until run +48 h", flush=True)
+    print(f"ICON-D2 OK: {len(found)} maps; forecast until run +48 h; snowfall={mod.SNOW_METHOD}", flush=True)
 
 
 if __name__ == "__main__":
