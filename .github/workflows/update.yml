@@ -31,6 +31,8 @@ jobs:
       SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
       HYBRID_GRID_STEP: '0.008'
       HYBRID_DPI: '200'
+      HYBRID_AREAS: alps,alps_west,alps_east
+      HYBRID_EXTRA_DPI: '150'
       HYBRID_MIN_MODELS: '2'
       ECMWF_AREAS: alps,full,alps_west,alps_east
       ECMWF_N_DAYS: '7'
@@ -41,9 +43,11 @@ jobs:
       ECMWF_MAX_RUN_AGE_H: '24'
       ICON_D2_AREAS: alps
       ICON_D2_DPI: '200'
+      ICON_D2_DEM_DOWNSCALE: '1'
+      ICON_D2_GRID_STEP_ALPS: '0.008'
       ICON_D2_MAX_RUN_AGE_H: '24'
       ICON_D2_TEMPERATURE: '1'
-      GFS_AREAS: alps
+      GFS_AREAS: alps,full,alps_west,alps_east
       GFS_N_DAYS: '7'
       GFS_GROUND_SNOW: '0'
       GFS_DPI: '150'
