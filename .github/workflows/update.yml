@@ -1,4 +1,4 @@
-name: Update SnowHybrid + ECMWF + ICON-D2 + GFS + Alpine Snow Tables (hourly)
+name: Update SnowHybrid + ECMWF + ICON-D2 + ICON-EU + GFS + Alpine Snow Tables (hourly)
 
 on:
   schedule:
@@ -56,6 +56,15 @@ jobs:
       GFS_GRID_STEP_FULL: '0.012'
       GFS_MAX_RUN_AGE_H: '24'
       GFS_DOWNLOAD_SOURCE: auto
+      ICON_EU_AREAS: alps,full,alps_west,alps_east
+      ICON_EU_N_DAYS: '5'
+      ICON_EU_GROUND_SNOW: '0'
+      ICON_EU_DPI: '150'
+      ICON_EU_EXTRA_DPI: '130'
+      ICON_EU_GRID_STEP_ALPS: '0.008'
+      ICON_EU_GRID_STEP_FULL: '0.012'
+      ICON_EU_MAX_RUN_AGE_H: '24'
+      ICON_EU_TIMEOUT_MINUTES: '25'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -94,6 +103,7 @@ jobs:
             _weather_cache/data/*.grib
             _weather_cache/data/*.bz2
             _weather_cache/data/*.nc
+            _weather_cache/data/icon-eu-subset_*.npz
             _weather_cache/data/horizontal_constants*
             _weather_cache/rendered
             _weather_cache/bundles
@@ -105,6 +115,7 @@ jobs:
           python run_forecast.py --check
           python test_weather_update.py
           python test_weather_optimization.py
+          python test_icon_eu.py
           python alpine_snow_tables.py self-test
       - name: Prepare numerical capture hooks
         run: |
@@ -127,6 +138,7 @@ jobs:
             _weather_cache/data/*.grib
             _weather_cache/data/*.bz2
             _weather_cache/data/*.nc
+            _weather_cache/data/icon-eu-subset_*.npz
             _weather_cache/data/horizontal_constants*
             _weather_cache/rendered
             _weather_cache/bundles
