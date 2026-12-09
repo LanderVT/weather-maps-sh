@@ -1,31 +1,19 @@
 #!/usr/bin/env python3
-"""Compute six Alpine snow-depth anomaly maps for December 9, 2021-2026.
+"""Alpine snow-depth anomalies for the same calendar day in 2021-2026.
 
-Scientific basis:
-  * S3M-Alps_HS: current (2021-2025) and normal (1991-2020), daily, 500 m;
-  * DWD ICON-D2 H_SNOW: preliminary 2026 map only, as S3M ends 2025.
-
-Outputs (if source data can be downloaded): 12 PNG maps (percentage and cm),
-2 montage PNGs, climatology and statistics. The year 2026 map is explicitly
-marked 'mixed-model/unadjusted' and cannot be interpreted as a homogeneous
-model-to-model time series without a bias assessment.
-
-Network access to S3M COG and DWD GRIB is required. Never generates fake maps.
+Historical fields and the 1991-2020 reference are S3M-Alps HS. The 2026
+field is ICON-D2 H_SNOW, acquired using the repository's native-grid reader.
+All depth calculations use metres. The mixed-model 2026 result is provisional.
 """
 from __future__ import annotations
+
 import argparse
-import bz2
-import csv
 from datetime import date, datetime, timedelta, timezone
-from html import unescape
 import json
 import logging
-import math
 from pathlib import Path
-import re
-import sys
-import time
-from urllib.parse import urljoin
+import traceback
+from urllib.parse import quote
 
 import numpy as np
 import requests
@@ -33,381 +21,485 @@ import rasterio
 from rasterio.enums import Resampling
 from rasterio.transform import from_origin
 from rasterio.vrt import WarpedVRT
+from rasterio.warp import reproject
 
-STAC_ENDPOINT = 'https://stac.eurac.edu/'
+STAC_URL = 'https://stac.eurac.edu/'
 COLLECTION = 'S3M-Alps_HS'
-DWD_BASE = 'https://opendata.dwd.de/weather/nwp/icon-d2/grib'
-# Alpine map extent (EPSG:4326); 0.025 degrees is a 1.9-2.8 km plotting grid.
+BUCKET = 'https://eurac-eo.s3-eu-west-1.amazonaws.com/'
 WEST, EAST, SOUTH, NORTH, RES = 5.0, 17.25, 43.65, 48.85, 0.025
 WIDTH = round((EAST - WEST) / RES)
 HEIGHT = round((NORTH - SOUTH) / RES)
 TRANSFORM = from_origin(WEST, NORTH, RES, RES)
-CITIES = [
-    ('Genève', 6.145, 46.205), ('Chamonix', 6.869, 45.924),
-    ('Zermatt', 7.749, 46.021), ('Zürich', 8.54, 47.38),
-    ('Davos', 9.84, 46.80), ('St. Moritz', 9.84, 46.50),
-    ('Innsbruck', 11.39, 47.26), ('Bolzano', 11.36, 46.50),
-    ('Salzburg', 13.05, 47.80), ('Grenoble', 5.73, 45.19),
-]
+SHAPE = (HEIGHT, WIDTH)
 LOG = logging.getLogger('alps-snow')
+CITIES = [('Geneve',6.145,46.205),('Chamonix',6.869,45.924),
+          ('Zermatt',7.749,46.021),('Zurich',8.54,47.38),
+          ('Davos',9.84,46.80),('St. Moritz',9.84,46.50),
+          ('Innsbruck',11.39,47.26),('Bolzano',11.36,46.50),
+          ('Salzburg',13.05,47.80),('Grenoble',5.73,45.19)]
 
 
-def request_with_retry(session: requests.Session, url: str, *, timeout=90):
-    last = None
-    for attempt in range(4):
-        try:
-            reply = session.get(url, timeout=timeout)
-            reply.raise_for_status()
-            return reply
-        except requests.RequestException as exc:
-            last = exc
-            if attempt < 3:
-                time.sleep(min(2 ** attempt * 2, 12))
-    raise RuntimeError(f'Could not download {url}: {last}')
+def write_json(path, obj):
+    Path(path).write_text(json.dumps(obj, indent=2, ensure_ascii=False,
+                                     default=str), encoding='utf-8')
 
 
-def find_stac_asset(catalog, day: date):
-    query = f'{day.isoformat()}T00:00:00Z/{day.isoformat()}T23:59:59Z'
-    results = list(catalog.search(collections=[COLLECTION], datetime=query, max_items=5).items())
-    if not results:
-        raise FileNotFoundError(f'S3M-Alps snow-height raster missing for {day}')
-    if len(results) > 1:
-        LOG.warning('Found %d S3M STAC items for %s; selecting first.', len(results), day)
-    item = results[0]
+def session_with_retry():
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+    s = requests.Session()
+    s.mount('https://', HTTPAdapter(max_retries=Retry(
+        total=3, connect=3, read=2, backoff_factor=1.0,
+        status_forcelist=(429,500,502,503,504), allowed_methods=('GET','HEAD'))))
+    return s
+
+
+def open_catalog():
+    from pystac_client import Client
+    catalog = Client.open(STAC_URL)
+    collection = catalog.get_collection(COLLECTION)
+    return catalog, collection.to_dict()
+
+
+def find_s3m(catalog, day):
+    interval = f'{day}T00:00:00Z/{day}T23:59:59Z'
+    query = dict(collections=[COLLECTION], datetime=interval, max_items=5)
+    try:
+        items = list(catalog.search(**query).items())
+    except Exception as exc:
+        LOG.warning('STAC POST search failed (%s); trying GET.', exc)
+        items = list(catalog.search(method='GET', **query).items())
+    if len(items) != 1:
+        raise RuntimeError(f'S3M {day}: expected 1 raster, found {len(items)}: '
+                           f'{[i.id for i in items]}')
+    item = items[0]
     asset = item.assets.get(COLLECTION)
     if asset is None:
-        tif_assets = [a for a in item.assets.values() if '.tif' in a.href.lower()]
-        if len(tif_assets) != 1:
-            raise ValueError(f'Cannot determine S3M GeoTIFF asset for {day}: {list(item.assets)}')
-        asset = tif_assets[0]
+        candidates = [a for a in item.assets.values()
+                      if '.tif' in a.href.lower()]
+        if len(candidates) != 1:
+            raise RuntimeError(f'S3M {day}: ambiguous assets {list(item.assets)}')
+        asset = candidates[0]
     href = asset.get_absolute_href() or asset.href
-    if not href.startswith('https://'):
-        href = f'https://eurac-eo.s3-eu-west-1.amazonaws.com/{COLLECTION}/{item.id}.tif'
-    return item.id, href, asset.extra_fields
+    canonical = BUCKET + COLLECTION + '/' + quote(item.id, safe='') + '.tif'
+    urls = list(dict.fromkeys([u for u in (href, canonical)
+                              if u.startswith('https://')]))
+    return item.id, urls, asset.extra_fields, item.properties
 
 
-def unit_scale(unit: str, ds, extra: dict) -> float:
-    if unit in ('m', 'cm', 'mm'):
-        return {'m':1.,'cm':.01,'mm':.001}[unit]
-    candidates = [*ds.units, ds.tags(1).get('unit'), ds.tags(1).get('units')]
-    for band in extra.get('raster:bands', []):
-        candidates += [band.get('unit'), band.get('units')]
-    for val in candidates:
-        if not val:
-            continue
-        v = str(val).lower().strip()
-        if v in ('m','meter','metre','meters','metres'):
-            return 1.
-        if v in ('cm','centimeter','centimetre','centimeters','centimetres'):
-            return .01
-        if v in ('mm','millimeter','millimetre','millimeters','millimetres'):
-            return .001
-    raise RuntimeError('Cannot confirm S3M unit. Inspect the source and use --s3m-unit m|cm|mm.')
+def to_metres(unit):
+    if unit is None:
+        return None
+    key = str(unit).strip().lower().strip('[]()')
+    table = {'m':1., 'meter':1., 'metre':1., 'meters':1., 'metres':1.,
+             'cm':.01, 'centimeter':.01, 'centimetre':.01,
+             'centimeters':.01, 'centimetres':.01,
+             'mm':.001, 'millimeter':.001, 'millimetre':.001,
+             'millimeters':.001, 'millimetres':.001}
+    return table.get(key)
 
 
-def grid_from_raster(src, factor: float, verbose=False):
-    """Average-resample a georeferenced raster onto one shared Alpine 0.025deg grid."""
-    if src.crs is None:
-        raise ValueError('Raster has no CRS. Cannot place data on a map safely.')
-    with WarpedVRT(src, crs='EPSG:4326', transform=TRANSFORM,
-                   width=WIDTH, height=HEIGHT, resampling=Resampling.average,
+def read_units(meta):
+    """Read explicit unit fields only; never infer units from a depth range."""
+    if not isinstance(meta, dict):
+        return []
+    found = [meta.get('unit'), meta.get('units')]
+    for key in ('raster:bands', 'bands'):
+        if isinstance(meta.get(key), list):
+            for band in meta[key]:
+                if isinstance(band, dict):
+                    found += [band.get('unit'), band.get('units')]
+    return [x for x in found if x is not None]
+
+
+def raster_metadata(ds, extra, props, collection):
+    tags = {**ds.tags(), **ds.tags(1)}
+    units = [u for u in ds.units if u is not None]
+    units += [v for k,v in tags.items() if k.lower() in
+              ('unit','units','unittype','unit_type')]
+    units += read_units(extra) + read_units(props)
+    # Collection-level band metadata is a fallback, not a guessed conversion.
+    collection_units = read_units(collection)
+    for key in ('item_assets', 'assets'):
+        assets = collection.get(key, {})
+        if isinstance(assets, dict):
+            collection_units += read_units(assets.get(COLLECTION, {}))
+    if not any(to_metres(u) is not None for u in units):
+        units += collection_units
+    return {'raster_units':list(ds.units), 'unit_candidates':units,
+            'band_scale':ds.scales[0], 'band_offset':ds.offsets[0],
+            'nodata':ds.nodata, 'dtype':ds.dtypes[0], 'crs':str(ds.crs),
+            'shape':[ds.height,ds.width], 'tags':tags,
+            'asset_metadata':extra, 'item_properties':props}
+
+
+class S3MUnitError(RuntimeError):
+    pass
+
+
+def s3m_factor(unit, metadata):
+    found = {to_metres(u) for u in metadata['unit_candidates']}
+    found.discard(None)
+    if unit != 'auto':
+        override = to_metres(unit)
+        if found and found != {override}:
+            raise S3MUnitError(f'Explicit --s3m-unit {unit} conflicts with '
+                               f'file metadata {metadata["unit_candidates"]}.')
+        return override
+    if len(found) == 1:
+        return found.pop()
+    raise S3MUnitError('S3M unit missing or contradictory. See s3m_metadata.json '
+                       'in the artifact; verify product units before choosing m/cm/mm. '
+                       f'Candidates: {metadata["unit_candidates"]}')
+
+
+def check_depth(a, source):
+    a = np.asarray(a, dtype=np.float32).copy()
+    a[~np.isfinite(a)] = np.nan
+    v = a[np.isfinite(a)]
+    if v.size == 0:
+        raise RuntimeError(f'{source}: no valid snow-depth pixels')
+    if float(v.min()) < -.05 or float(np.percentile(v,99)) > 25:
+        raise RuntimeError(f'{source}: invalid depths: min={v.min():.4g} m, '
+                           f'p99={np.percentile(v,99):.4g} m; check scale/nodata/unit')
+    a[a < 0] = 0
+    return a
+
+
+def raster_grid(ds, factor):
+    if ds.crs is None:
+        raise RuntimeError('S3M raster CRS is missing')
+    with WarpedVRT(ds, crs='EPSG:4326', transform=TRANSFORM, width=WIDTH,
+                   height=HEIGHT, resampling=Resampling.average,
                    dtype='float32', nodata=np.nan) as vrt:
-        arr = vrt.read(1, masked=True).filled(np.nan).astype(np.float32)
-    # Rasterio/GDAL do not automatically apply GeoTIFF band scale and offset.
-    band_scale = src.scales[0] if src.scales else 1.0
-    band_offset = src.offsets[0] if src.offsets else 0.0
-    arr = (arr * band_scale + band_offset) * factor
-    arr[~np.isfinite(arr)] = np.nan
-    # Catch incorrect S3M unit / scale. Dec snow depth > 25m at 2km is implausible.
-    finite = arr[np.isfinite(arr)]
-    if finite.size == 0:
-        raise RuntimeError('Raster has no data in Alps bounding box.')
-    p99 = float(np.percentile(finite, 99))
-    if p99 > 25 or np.percentile(finite, 1) < -.05:
-        raise RuntimeError(f'Inconsistent snow depth (p99={p99:.1f}m). Check units/nodata.')
-    return np.maximum(0., arr)
+        a = vrt.read(1, masked=True).astype('float32').filled(np.nan)
+    a = (a * ds.scales[0] + ds.offsets[0]) * factor
+    return check_depth(a, 'S3M')
 
 
-def load_s3m(catalog, day: date, cache: Path, unit: str, audit: list):
-    path = cache / f'S3M_{day:%Y%m%d}_{unit}.npy'
-    if path.exists():
-        return np.load(path)
-    item_id, href, extra = find_stac_asset(catalog, day)
-    LOG.info('%s S3M item %s', day, item_id)
-    with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN='EMPTY_DIR',
-                      GDAL_HTTP_MAX_RETRY='4', GDAL_HTTP_RETRY_DELAY='2',
-                      CPL_VSIL_CURL_ALLOWED_EXTENSIONS='.tif,.tiff'):
-        with rasterio.open(href) as raster:
-            factor = unit_scale(unit, raster, extra)
-            arr = grid_from_raster(raster, factor)
-    np.save(path, arr)
-    audit.append({'date':str(day), 'model':'S3M-Alps_HS', 'item':item_id,
-                  'url':href, 'unit_to_m':factor})
-    return arr
-
-
-def dwd_candidates(session, when: date):
-    found=[]
-    # Current rolling OpenData archive only; old cycles disappear within hours.
-    for cycle in ('00','03','06','09','12','15','18','21'):
-        base = f'{DWD_BASE}/{cycle}/h_snow/'
+def with_s3m_raster(catalog, collection, day, unit, out, callback):
+    """Open the COG and run callback(ds, factor); retain diagnostic metadata."""
+    item, urls, extra, props = find_s3m(catalog, day)
+    errors = []
+    for url in urls:
+        LOG.info('S3M %s: %s', day, url)
         try:
-            html = request_with_retry(session, base, timeout=25).text
-        except Exception as e:
-            LOG.warning('No DWD listing for %s: %s', base, e)
+            with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN='EMPTY_DIR',
+                              GDAL_HTTP_MAX_RETRY='3', GDAL_HTTP_RETRY_DELAY='2',
+                              CPL_VSIL_CURL_ALLOWED_EXTENSIONS='.tif,.tiff'):
+                with rasterio.open(url) as ds:
+                    meta = raster_metadata(ds, extra, props, collection)
+                    meta.update(date=str(day), item=item, url=url)
+                    # A sample of stored values helps diagnose absent metadata.
+                    small = ds.read(1, out_shape=(min(ds.height,128),min(ds.width,128)),
+                                    masked=True).compressed()
+                    small = small[np.isfinite(small)]
+                    if small.size:
+                        meta['raw_sample_percentiles'] = np.percentile(
+                            small,[0,25,50,75,95,99,100]).tolist()
+                    write_json(Path(out)/'s3m_metadata.json', meta)
+                    factor = s3m_factor(unit, meta)
+                    result = callback(ds, factor)
+                    return result, {'date':str(day),'model':COLLECTION,'item':item,
+                                    'url':url,'unit_to_m':factor,
+                                    'scale':ds.scales[0],'offset':ds.offsets[0]}
+        except S3MUnitError:
+            raise
+        except rasterio.errors.RasterioIOError as exc:
+            errors.append(f'{url}: {exc}')
+    raise RuntimeError(f'Unable to open S3M raster {day}: {errors}')
+
+
+def load_s3m(catalog, collection, day, cache, unit, out, audit):
+    # Version cache entries because unit checks and provenance changed.
+    path = cache/f'S3M_v2_{day:%Y%m%d}_{unit}.npy'
+    meta = path.with_suffix('.json')
+    if path.exists() and meta.exists():
+        a = np.load(path, allow_pickle=False)
+        if a.shape == SHAPE:
+            audit.append({**json.loads(meta.read_text()), 'cached':True})
+            return a
+    a, source = with_s3m_raster(catalog, collection, day, unit, out, raster_grid)
+    np.save(path, a)
+    write_json(meta, source)
+    audit.append(source)
+    return a
+
+
+def native_icon(day, out, cache):
+    """Reuse dwd_icon_native.py, already in the operational repository."""
+    import dwd_icon_native as native
+    # Save a reusable current-day snapshot OUTSIDE cache for the Actions artifact.
+    snapshot = out/f'ICON_D2_H_SNOW_{day:%Y%m%d}.npz'
+    metadata_path = snapshot.with_suffix('.json')
+    if snapshot.exists() and metadata_path.exists():
+        a = np.load(snapshot, allow_pickle=False)['snow_depth_m']
+        if a.shape == SHAPE:
+            return a, json.loads(metadata_path.read_text())
+    s = session_with_retry()
+    now = datetime.now(timezone.utc)
+    if day > now.date():
+        raise RuntimeError(f'Target day {day} is in the future')
+    folder = cache/'native_grib'
+    errors = []
+    # Choose the latest complete +0 UTC run on exactly the target date.
+    for hour in (21,18,15,12,9,6,3,0):
+        run = datetime(day.year,day.month,day.day,hour,tzinfo=timezone.utc)
+        if run > now:
             continue
-        names = [unescape(n) for n in re.findall(r'href=["\']([^"\']+)["\']',html,flags=re.I)]
-        for name in names:
-            if 'regular-lat-lon' not in name or not name.endswith('h_snow.grib2.bz2'):
-                continue
-            match = re.search(r'_(\d{10})_(\d{3})_',name)
-            if not match:
-                continue
-            run = datetime.strptime(match.group(1),'%Y%m%d%H').replace(tzinfo=timezone.utc)
-            lead = int(match.group(2))
-            valid = run + timedelta(hours=lead)
-            if valid.date() != when or lead > 6:
-                continue
-            found.append((run, lead, valid, urljoin(base, name)))
-    # Prefer +000 initial analysis, then most recent available near-zero lead.
-    found.sort(key=lambda x: (x[0], -x[1]), reverse=True)
-    return found
-
-
-def load_dwd_today(day: date, cache: Path, session, audit: list):
-    grib_dir = cache / 'dwd'
-    grib_dir.mkdir(parents=True, exist_ok=True)
-    options = dwd_candidates(session,day)
-    if not options:
-        raise RuntimeError(f'No rolling ICON-D2 H_SNOW file available for {day}; '
-                           'DWD removes old runs from open data. Run on the requested date.')
-    run, lead, valid, url = options[0]
-    grib = grib_dir / f'ICON_D2_{run:%Y%m%d%H}_{lead:03d}.grib2'
-    if not grib.exists():
-        LOG.info('Downloading ICON-D2 %s, +%dh valid %s',run,lead,valid)
-        payload = request_with_retry(session, url,timeout=100).content
-        if not payload:
-            raise RuntimeError('Empty ICON-D2 response')
         try:
-            if url.endswith('.bz2'):
-                payload = bz2.decompress(payload)
-        except OSError as e:
-            raise RuntimeError(f'Invalid bz2 download {url}: {e}') from e
-        grib.write_bytes(payload)
-    with rasterio.open(grib) as ds:
-        LOG.info('DWD GRIB source CRS %s, size %sx%s bands %s',ds.crs,ds.width,ds.height,ds.count)
-        arr = grid_from_raster(ds,1.)  # DWD H_SNOW definition is metres.
-    audit.append({'date':str(day),'model':'DWD_ICON_D2_H_SNOW','item':str(grib),
-                  'url':url,'valid_utc':valid.isoformat(), 'lead_hours':lead})
-    return arr, valid, lead
+            fields = ('H_SNOW','CLAT','CLON')
+            if not all(native.exists(s,native.field_url(run,0,p)[0]) for p in fields):
+                continue
+            lon,lat,a,unit = native.load(s,folder,run,0,'H_SNOW',
+                                         box=(WEST-.05,EAST+.05,SOUTH-.05,NORTH+.05))
+            factor = to_metres(unit)
+            if factor != 1.:
+                raise RuntimeError(f'Unexpected DWD H_SNOW unit {unit!r}; expected metres')
+            lon,lat,a = np.asarray(lon),np.asarray(lat),np.asarray(a)
+            if lon.size < 2 or lat.size < 2 or a.shape != (lat.size,lon.size):
+                raise RuntimeError('Native ICON reader returned an invalid grid')
+            dx,dy = float(np.median(np.diff(lon))),float(np.median(np.diff(lat)))
+            if dx <= 0 or dy <= 0:
+                raise RuntimeError('Expected increasing native-reader lon/lat axes')
+            dest = np.full(SHAPE,np.nan,dtype=np.float32)
+            reproject(a[::-1].astype('float32'), dest,
+                      src_transform=from_origin(lon[0]-dx/2,lat[-1]+dy/2,dx,dy),
+                      src_crs='EPSG:4326',src_nodata=np.nan,
+                      dst_transform=TRANSFORM,dst_crs='EPSG:4326',dst_nodata=np.nan,
+                      resampling=Resampling.average)
+            dest = check_depth(dest,'ICON-D2 H_SNOW')
+            source = {'date':str(day),'model':'DWD ICON-D2 H_SNOW',
+                      'valid_utc':run.isoformat(),'lead_hours':0,'unit':'m',
+                      'url':native.field_url(run,0,'H_SNOW')[0],
+                      'remap':'native nearest to 0.02 deg, then average to 0.025 deg'}
+            np.savez_compressed(snapshot,snow_depth_m=dest,
+                                lon=WEST+(np.arange(WIDTH)+.5)*RES,
+                                lat=NORTH-(np.arange(HEIGHT)+.5)*RES)
+            write_json(metadata_path,source)
+            LOG.info('Saved ICON snapshot %s',snapshot)
+            return dest, source
+        except Exception as exc:
+            errors.append(f'{run.isoformat()}: {exc}')
+            LOG.warning('ICON run failed: %s',errors[-1])
+    raise RuntimeError(f'No complete native H_SNOW +0 run for {day}. '
+                       f'DWD retains only recent runs. Errors: {errors}')
 
 
-def compute_clim(catalog, cache: Path, unit: str, audit: list, month=12, day=9):
-    # Exact calendar-day 1991-2020 climatology. No artificially interpolated dates.
-    filename = cache / f'climatology_{month:02d}{day:02d}_1991_2020_{unit}.npz'
-    if filename.exists():
-        data=np.load(filename)
-        return data['mean'],data['count']
-    total=np.zeros((HEIGHT,WIDTH), dtype=np.float64)
-    count=np.zeros((HEIGHT,WIDTH), dtype=np.uint8)
-    for year in range(1991,2021):
-        sample=load_s3m(catalog,date(year,month,day),cache,unit,audit)
-        mask=np.isfinite(sample)
-        total[mask]+=sample[mask]
-        count[mask]+=1
-    clim=np.full_like(total,np.nan,dtype=np.float32)
-    good=count>=27  # Require 90% of normal years for pixel inclusion.
-    clim[good]=(total[good]/count[good]).astype(np.float32)
-    np.savez_compressed(filename,mean=clim,count=count)
-    return clim,count
-
-
-def anomaly(data,clim,*,metric='pct', minimum_normal_m=.20):
-    good=np.isfinite(data)&np.isfinite(clim)&(clim>=minimum_normal_m)
-    value=np.full_like(clim,np.nan,dtype=np.float32)
-    if metric=='pct':
-        value[good] = 100. * (data[good]/clim[good] - 1.)
-    elif metric=='cm':
-        value[good] = 100. * (data[good] - clim[good])
+def anomaly(depth, normal, metric):
+    valid = np.isfinite(depth) & np.isfinite(normal) & (normal >= .20)
+    a = np.full(normal.shape,np.nan,dtype=np.float32)
+    if metric == 'pct':
+        a[valid] = 100*(depth[valid]/normal[valid]-1)
+    elif metric == 'cm':
+        a[valid] = 100*(depth[valid]-normal[valid])
     else:
         raise ValueError(metric)
-    return value
+    return a
 
 
-def decorate(ax, year:int, model:str, label_extra:str='',font_size=11):
+def climatology(catalog, collection, target, cache, unit, out, audit):
+    total = np.zeros(SHAPE,dtype=np.float64)
+    n = np.zeros(SHAPE,dtype=np.uint8)
+    # Missing individual days may be tolerated only if >=27 years remain per cell.
+    failures = []
+    for year in range(1991,2021):
+        day = date(year,target.month,target.day)
+        try:
+            a = load_s3m(catalog,collection,day,cache,unit,out,audit)
+        except S3MUnitError:
+            raise
+        except Exception as exc:
+            LOG.error('S3M normal %s failed: %s',day,exc)
+            failures.append({'date':str(day),'error':str(exc)})
+            write_json(out/'climatology_failures.json',failures)
+            if len(failures)>3:
+                raise RuntimeError('More than three climatology years failed') from exc
+            continue
+        mask = np.isfinite(a)
+        total[mask] += a[mask]
+        n[mask] += 1
+    mean = np.full(SHAPE,np.nan,dtype=np.float32)
+    np.divide(total,n,out=mean,where=n>=27)
+    if not np.isfinite(mean).any():
+        raise RuntimeError('No grid cells with >=27 valid climatology years')
+    np.savez_compressed(out/f's3m_normal_{target:%m%d}_1991_2020.npz',
+                        snow_depth_m=mean,valid_years=n)
+    return mean,n
+
+
+def decorate(ax, day, source, small=False):
     from matplotlib import patheffects
-    ax.set_xlim(WEST,EAST)
-    ax.set_ylim(SOUTH,NORTH)
-    ax.set_aspect(1.35)
-    ax.set_facecolor('#f0f3f5')
+    ax.set(xlim=(WEST,EAST),ylim=(SOUTH,NORTH),aspect=1.38,
+           facecolor='#edf1f4',xticks=np.arange(6,18,2),yticks=np.arange(44,49))
     try:
         from mpl_toolkits.basemap import Basemap
-        m=Basemap(projection='cyl', llcrnrlon=WEST, urcrnrlon=EAST,
-            llcrnrlat=SOUTH, urcrnrlat=NORTH, resolution='l',ax=ax)
-        m.drawcountries(linewidth=.55,color='#64748b')
-        m.drawcoastlines(linewidth=.45,color='#64748b')
+        m = Basemap(projection='cyl',llcrnrlon=WEST,urcrnrlon=EAST,
+                    llcrnrlat=SOUTH,urcrnrlat=NORTH,resolution='l',ax=ax)
+        m.drawcountries(linewidth=.55,color='#687787')
+        m.drawcoastlines(linewidth=.45,color='#687787')
     except Exception as exc:
-        LOG.warning('Could not draw boundary layer: %s',exc)
-    for name, lon, lat in CITIES:
-        if lon<WEST or lon>EAST or lat<SOUTH or lat>NORTH:
-            continue
-        ax.plot([lon],[lat],marker='o',ms=1.8,color='#27344c')
-        t=ax.text(lon+.07,lat+.04,name,fontsize=font_size-3,color='#17212d',
-                  ha='left',va='center')
-        t.set_path_effects([patheffects.withStroke(linewidth=2,foreground='white',alpha=.85)])
-    ax.set_xticks(np.arange(6,18,2))
-    ax.set_yticks([44,45,46,47,48])
-    ax.tick_params(labelsize=font_size-3,colors='#506274')
-    ax.set_title(f'9 DECEMBER {year}',size=font_size+5,weight='bold',loc='left',pad=7)
-    ax.text(.99,1.017,model, transform=ax.transAxes,ha='right',va='bottom',
-            color='#5a6473',fontsize=font_size-3)
-    if label_extra:
-        ax.text(.5,-.13,label_extra,transform=ax.transAxes,ha='center',
-                va='top',fontsize=font_size-3,color='#b42318' if 'VOORLOPIG' in label_extra else '#64748b')
+        LOG.warning('Boundary layer unavailable: %s',exc)
+    for name,x,y in CITIES:
+        ax.plot(x,y,'.',ms=2,color='#26384b')
+        t=ax.text(x+.06,y+.04,name,fontsize=5.8 if small else 8,color='#22303d')
+        t.set_path_effects([patheffects.withStroke(linewidth=1.7,foreground='white')])
+    ax.tick_params(labelsize=7 if small else 9)
+    ax.set_title(f'{day:%d-%m-%Y} | {source}',loc='left',fontsize=9 if small else 13,
+                 fontweight='bold')
 
 
-def make_single_map(values,year,metric,model,output: Path,provisional=False):
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
+def draw(ax, a, metric):
     from matplotlib.colors import TwoSlopeNorm
-    fig,ax=plt.subplots(figsize=(14,7.1),facecolor='white')
-    norm=TwoSlopeNorm(vmin=-100 if metric=='pct' else -150, vcenter=0,
-                      vmax=200 if metric=='pct' else 150)
-    display=np.ma.masked_invalid(values)
-    im=ax.imshow(display,interpolation='nearest',origin='upper',
-             extent=(WEST,EAST,SOUTH,NORTH), cmap='RdBu',norm=norm,alpha=.98)
-    decorate(ax,year,model,
-             'VOORLOPIG: ICON-D2 vergeleken met S3M-klimatologie (niet bias-gecorrigeerd)'
-             if provisional else 'S3M-Alps vs. S3M-Alps 1991–2020',font_size=12)
-    cb=fig.colorbar(im,ax=ax,orientation='horizontal',shrink=.75,pad=.12,aspect=35,extend='both')
-    cb.set_label('Sneeuwhoogte-afwijking (%) t.o.v. 1991–2020' if metric=='pct'
-                 else 'Sneeuwhoogte-afwijking (cm) t.o.v. 1991–2020', fontsize=12)
-    fig.text(.5,.013,'Geen kleur: normale sneeuwhoogte < 20 cm of ontbrekende data  •  Bron: Eurac S3M-Alps; DWD ICON-D2 (alleen 2026)',
-             ha='center',fontsize=9,color='#64748b')
-    fig.subplots_adjust(left=.05,right=.97,top=.94,bottom=.18)
-    filename=output/f'sneeuwhoogte_anomalie_{metric}_{year}1209.png'
-    fig.savefig(filename,dpi=200,facecolor='white')
+    norm = TwoSlopeNorm(vmin=-100 if metric=='pct' else -150,
+                        vcenter=0,vmax=200 if metric=='pct' else 150)
+    return ax.imshow(np.ma.masked_invalid(a),origin='upper',interpolation='nearest',
+                     extent=(WEST,EAST,SOUTH,NORTH),cmap='RdBu',norm=norm)
+
+
+def label(metric):
+    return 'Afwijking t.o.v. 1991-2020 (' + ('%' if metric=='pct' else 'cm') + ')'
+
+
+def save_map(a, day, metric, source, out):
+    import matplotlib.pyplot as plt
+    fig,ax=plt.subplots(figsize=(12.5,6.7),layout='constrained')
+    im=draw(ax,a,metric)
+    decorate(ax,day,source)
+    fig.colorbar(im,ax=ax,orientation='horizontal',fraction=.055,pad=.07,
+                 extend='both',label=label(metric))
+    fig.suptitle('Sneeuwhoogte in de Alpen',fontsize=17,fontweight='bold')
+    fig.text(.5,.002,'S3M-Alps / Eurac Research | DWD ICON-D2 (2026) | normaal >= 20 cm',
+             ha='center',fontsize=8)
+    fig.savefig(out/f'sneeuwhoogte_anomalie_{metric}_{day:%Y%m%d}.png',dpi=170)
     plt.close(fig)
-    LOG.info('Saved %s',filename)
 
 
-def make_montage(anomalies:dict,metric:str,output:Path):
-    import matplotlib
-    matplotlib.use('Agg')
+def montage(maps, target, metric, sources, out):
     import matplotlib.pyplot as plt
-    from matplotlib.colors import TwoSlopeNorm
-    fig,axs=plt.subplots(2,3,figsize=(19.5,9.3),facecolor='white',layout='constrained')
-    norm=TwoSlopeNorm(vmin=-100 if metric=='pct' else -150,vcenter=0,
-                      vmax=200 if metric=='pct' else 150)
+    fig,axes=plt.subplots(2,3,figsize=(19.5,9.3),layout='constrained')
     im=None
-    for ax,year in zip(axs.flat,range(2021,2027)):
-        if year not in anomalies:
-            ax.set_facecolor('#f2f5f7')
-            ax.text(.5,.5,'Geen brondata beschikbaar\nGeen kaart berekend',
-                    transform=ax.transAxes,ha='center',va='center',fontsize=15)
-            ax.set_xticks([]);ax.set_yticks([])
-            ax.set_title(f'9 DECEMBER {year}',weight='bold',loc='left')
+    for year,ax in zip(range(2021,2027),axes.flat):
+        day=date(year,target.month,target.day)
+        if year not in maps:
+            ax.set_axis_off()
+            ax.text(.5,.5,f'{day:%d-%m-%Y}\nGeen geldige brondata',
+                    transform=ax.transAxes,ha='center',va='center')
             continue
-        display=np.ma.masked_invalid(anomalies[year])
-        im=ax.imshow(display,interpolation='nearest',origin='upper',
-                      extent=(WEST,EAST,SOUTH,NORTH),cmap='RdBu',norm=norm)
-        decorate(ax,year,'ICON-D2 ⚠ (onafgesteld)' if year==2026 else 'S3M-Alps',font_size=10)
-    if im:
-        cb=fig.colorbar(im,ax=axs,orientation='horizontal',fraction=.035,pad=.04,
-                        shrink=.5,aspect=45,extend='both')
-        cb.set_label('Afwijking t.o.v. 1991–2020 (%)' if metric=='pct'
-                      else 'Afwijking t.o.v. 1991–2020 (cm)')
-    fig.suptitle('SNEEUWHOOGTE IN DE ALPEN  |  9 DECEMBER 2021–2026',
-                 fontsize=18,weight='bold')
-    filename=output/f'6_jaar_sneeuwhoogte_anomalie_{metric}.png'
-    fig.savefig(filename,dpi=175,facecolor='white')
+        im=draw(ax,maps[year],metric)
+        decorate(ax,day,sources[year],small=True)
+    if im is not None:
+        fig.colorbar(im,ax=axes,orientation='horizontal',fraction=.035,pad=.04,
+                     shrink=.55,extend='both',label=label(metric))
+    fig.suptitle(f'Sneeuwhoogte in de Alpen | {target:%d-%m}, 2021-2026',
+                 fontsize=18,fontweight='bold')
+    fig.savefig(out/f'6_jaar_sneeuwhoogte_anomalie_{metric}.png',dpi=170)
     plt.close(fig)
-    LOG.info('Saved %s',filename)
 
 
-def summary_stats(arr,year,metric):
-    good=arr[np.isfinite(arr)]
-    if good.size==0:
-        return {'year':year,'metric':metric,'pixels':0}
-    return {'year':year,'metric':metric,'pixels':int(good.size),
-            'mean':float(good.mean()),'median':float(np.median(good)),
-            'fraction_above_normal':float(np.mean(good>0)),
-            'min_display':float(np.percentile(good,2)),
-            'max_display':float(np.percentile(good,98))}
+def self_test():
+    import tempfile
+    normal=np.array([[.2,.5,.1],[1.,np.nan,.4]])
+    depth=np.array([[.4,.0,.2],[1.,.1,np.nan]])
+    pct=anomaly(depth,normal,'pct')
+    assert np.isclose(pct[0,0],100) and pct[0,1]==-100
+    assert np.isnan(pct[0,2]) and np.isnan(pct[1,1])
+    assert np.isclose(anomaly(depth,normal,'cm')[0,0],20)
+    assert s3m_factor('auto',{'unit_candidates':['cm']})==.01
+    try:
+        s3m_factor('auto',{'unit_candidates':[]})
+    except S3MUnitError:
+        pass
+    else:
+        raise AssertionError('Missing unit must fail')
+    with tempfile.TemporaryDirectory() as tmp:
+        a=np.full(SHAPE,np.nan,dtype=np.float32); a[30:60,90:150]=35
+        save_map(a,date(2025,12,9),'pct','synthetic test',Path(tmp))
+        assert len(list(Path(tmp).glob('*.png')))==1
+    print('SELF-TEST OK (offline)')
+
+
+def run(args):
+    out=Path(args.output); out.mkdir(parents=True,exist_ok=True)
+    cache=out/'cache'; cache.mkdir(exist_ok=True)
+    target=date.fromisoformat(args.target_date)
+    if target.year!=2026:
+        raise ValueError('This six-year workflow expects a 2026 target date')
+    audit=[]; failures=[]; maps={'cm':{},'pct':{}}; sources={}; stats=[]
+    icon=None; icon_source=None
+    try:
+        if not args.skip_2026:
+            try:
+                icon,icon_source=native_icon(target,out,cache)
+                audit.append(icon_source)
+            except Exception as exc:
+                LOG.exception('ICON-D2 current field failed; continue with S3M')
+                (out/'2026_DATA_MISSING.txt').write_text(str(exc),encoding='utf-8')
+                failures.append({'date':str(target),'error':str(exc)})
+        # Fetch the transient ICON field BEFORE the historical S3M processing.
+        catalog,collection=open_catalog()
+        normal,_=climatology(catalog,collection,target,cache,args.s3m_unit,out,audit)
+        for year in range(2021,2027):
+            day=date(year,target.month,target.day)
+            if year==2026 and icon is None:
+                continue
+            try:
+                if year==2026:
+                    depth=icon
+                    hour=datetime.fromisoformat(icon_source['valid_utc']).strftime('%HZ')
+                    source=f'ICON-D2 {hour} (voorlopig)'
+                else:
+                    depth=load_s3m(catalog,collection,day,cache,args.s3m_unit,out,audit)
+                    source='S3M-Alps'
+                sources[year]=source
+                for metric in maps:
+                    a=anomaly(depth,normal,metric)
+                    maps[metric][year]=a
+                    save_map(a,day,metric,source,out)
+                    v=a[np.isfinite(a)]
+                    stats.append({'year':year,'metric':metric,'pixels':int(v.size),
+                                  'mean':float(v.mean()) if v.size else None,
+                                  'median':float(np.median(v)) if v.size else None,
+                                  'fraction_above_normal':float((v>0).mean()) if v.size else None})
+            except S3MUnitError:
+                raise
+            except Exception as exc:
+                LOG.exception('Failed to process %s',day)
+                failures.append({'date':str(day),'error':str(exc)})
+        for metric in maps:
+            montage(maps[metric],target,metric,sources,out)
+        write_json(out/'statistics.json',stats)
+        (out/'NOTES.txt').write_text(
+            '2021-2025: S3M compared with its own 1991-2020 normal.\n'
+            '2026: uncalibrated ICON-D2 vs S3M, provisional.\n'
+            'Reference: same calendar day, >=27 valid years; normal >=20 cm.\n'
+            'Common plotting grid 0.025 degrees; model-to-model comparison, not observations.\n',
+            encoding='utf-8')
+        if failures:
+            raise RuntimeError(f'Incomplete run: {len(failures)} failure(s); '
+                               'successful maps remain in the artifact')
+    except Exception:
+        (out/'MAP_ERROR.txt').write_text(traceback.format_exc(),encoding='utf-8')
+        raise
+    finally:
+        write_json(out/'source_audit.json',audit)
+        write_json(out/'map_failures.json',failures)
 
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--target-date',default='2026-12-09',
-                    help='Target date for 2026 ICON-D2; defaults to 2026-12-09')
-    ap.add_argument('--s3m-unit',default='auto',choices=('auto','m','cm','mm'))
-    ap.add_argument('--output',default='snow_anomaly_results')
-    ap.add_argument('--skip-2026',action='store_true',help='Produce only S3M maps 2021-25')
-    ap.add_argument('--self-test',action='store_true',help='Offline math/plot sanity test; no actual source data')
-    args=ap.parse_args()
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--target-date',default='2026-12-09')
+    p.add_argument('--s3m-unit',default='auto',choices=('auto','m','cm','mm'))
+    p.add_argument('--output',default='snow_anomaly_results')
+    p.add_argument('--skip-2026',action='store_true')
+    p.add_argument('--self-test',action='store_true')
+    args=p.parse_args()
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
-    out=Path(args.output)
-    out.mkdir(parents=True,exist_ok=True)
-    cache=out/'cache'
-    cache.mkdir(parents=True,exist_ok=True)
     if args.self_test:
-        s=np.array([[.2,.4,np.nan],[1.,.0,.3]],dtype='float32')
-        clim=np.array([[.2,.2,.2],[.5,.1,.1]],dtype='float32')
-        z=anomaly(s,clim,metric='pct')
-        assert np.isclose(z[0,0],0) and np.isclose(z[0,1],100)
-        assert np.isclose(z[1,0],100) and np.isnan(z[1,1])
-        assert np.isclose(anomaly(s,clim,metric='cm')[0,1],20)
-        # Render a 2x3 map montage into a TEMP directory; never present this as real data.
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            toy=np.full((HEIGHT,WIDTH),np.nan,dtype='float32')
-            toy[30:60,90:170]=50
-            make_single_map(toy,2025,'pct','SYNTHETIC TEST',Path(tmp))
-            assert list(Path(tmp).glob('*.png'))
-        print('SELF-TEST OK. No real observations or anomaly maps were generated.')
-        return
-    target=date.fromisoformat(args.target_date)
-    audit=[]
-    from pystac_client import Client
-    LOG.info('Querying S3M-Alps STAC %s',STAC_ENDPOINT)
-    catalog=Client.open(STAC_ENDPOINT)
-    clim,count=compute_clim(catalog,cache,args.s3m_unit,audit,
-                            month=target.month,day=target.day)
-    pct_maps={}
-    cm_maps={}
-    stats=[]
-    for year in range(2021,2026):
-        day=date(year,target.month,target.day)
-        source=load_s3m(catalog,day,cache,args.s3m_unit,audit)
-        for metric, maps in (('pct',pct_maps),('cm',cm_maps)):
-            value=anomaly(source,clim,metric=metric)
-            maps[year]=value
-            make_single_map(value,year,metric,'S3M-Alps',out)
-            stats.append(summary_stats(value,year,metric))
-    if not args.skip_2026:
-        import requests
-        try:
-            session=requests.Session()
-            source,valid,lead=load_dwd_today(target,cache,session,audit)
-            for metric,maps in (('pct',pct_maps),('cm',cm_maps)):
-                value=anomaly(source,clim,metric=metric)
-                maps[2026]=value
-                make_single_map(value,2026,metric,f'ICON-D2 {valid:%HZ} (+{lead}h)',
-                                out,provisional=True)
-                stats.append(summary_stats(value,2026,metric))
-        except Exception as e:
-            LOG.error('2026 source not available: %s. 2021-25 outputs still valid.',e)
-            (out/'2026_DATA_MISSING.txt').write_text(str(e)+'\n',encoding='utf8')
-    make_montage(pct_maps,'pct',out)
-    make_montage(cm_maps,'cm',out)
-    np.savez_compressed(out/f's3m_normal_{target.month:02d}{target.day:02d}_1991_2020.npz',
-                        snow_depth_m=clim,valid_years=count)
-    (out/'statistics.json').write_text(json.dumps(stats,indent=2,ensure_ascii=False),encoding='utf8')
-    (out/'source_audit.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False),encoding='utf8')
-    notes='''WETENSCHAPPELIJKE AANDACHTSPUNTEN\n\n- 2021 t/m 2025: S3M-Alps_HS vs eigen 1991-2020 klimatologie, consistent.\n- 2026: DWD ICON-D2 H_SNOW vs S3M 1991-2020, niet onderling gekalibreerd.\n  Deze 2026 afwijking kan systematische modelverschillen bevatten.\n- S3M sneeuwhoogte is een reanalyse, geen directe waarneming.\n- Alleen kaartcellen met minstens 20 cm normale sneeuwhoogte worden weergegeven.\n- De referentie is het gemiddelde van precies 9 december in 1991-2020,\n  geaggregeerd naar ca. 2 km voordat anomalie wordt berekend.\n- S3M verwerkt elke kalenderdag, de ICON kaart gebruikt een specifieke UTC-modeltijd.\n- Zie source_audit.json voor exacte bestanden en geldigheid.\n- Ruimtelijke vergelijking en stationvalidatie zijn voor definitieve publicatie nodig.\n- S3M-Alps CC BY-SA 4.0, attributie: Eurac Research.\n'''
-    (out/'LEESMIJ.txt').write_text(notes,encoding='utf8')
-    print('Generated maps:',sorted(p.name for p in out.glob('*.png')))
+        self_test()
+    else:
+        run(args)
+
 
 if __name__=='__main__':
     main()
