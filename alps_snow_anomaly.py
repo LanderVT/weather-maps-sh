@@ -54,37 +54,222 @@ def session_with_retry():
     return s
 
 
+class S3MResolver:
+    """Read-only public catalog and object-store discovery. No guessed date keys."""
+    def __init__(self):
+        self.session = session_with_retry()
+        self.collection = {}
+        self.index = None
+        self.index_error = None
+        self.template = None
+        self.template_checked = False
+        self.routes = ['collection', 'search']
+        self.session.headers.update({'User-Agent': 'Alpine-snow-research/3.0',
+                                     'Accept': 'application/json, */*'})
+        try:
+            self.collection = self.get_json(STAC_URL + 'collections/' + COLLECTION)
+        except Exception as exc:
+            LOG.warning('STAC collection metadata unavailable: %s', exc)
+
+    def get_json(self, url, params=None):
+        r = self.session.get(url, params=params, timeout=(10, 30))
+        if not r.ok:
+            raise RuntimeError(f'HTTP {r.status_code} {r.url}: {r.text[:350]}')
+        return r.json()
+
+    def features(self, route, day=None):
+        params = {'limit': 5 if day else 20}
+        if route == 'collection':
+            url = STAC_URL + 'collections/' + COLLECTION + '/items'
+        else:
+            url = STAC_URL + 'search'
+            params['collections'] = COLLECTION
+        if day is not None:
+            params['datetime'] = f'{day}T00:00:00Z/{day}T23:59:59.999Z'
+        data = self.get_json(url, params)
+        items = data.get('features')
+        if not isinstance(items, list):
+            raise RuntimeError(f'{route}: no FeatureCollection features; keys={list(data)}')
+        return items
+
+    @staticmethod
+    def item_date(item):
+        p = item.get('properties', {})
+        stamp = p.get('datetime') or p.get('start_datetime')
+        try:
+            return date.fromisoformat(str(stamp)[:10])
+        except ValueError:
+            return None
+
+    @staticmethod
+    def item_result(item):
+        from urllib.parse import urljoin
+        assets = item.get('assets', {})
+        asset = assets.get(COLLECTION)
+        if asset is None:
+            tifs = [a for a in assets.values() if '.tif' in a.get('href','').lower()]
+            if len(tifs) != 1:
+                raise RuntimeError(f'Ambiguous S3M assets: {list(assets)}')
+            asset = tifs[0]
+        item_id = str(item['id'])
+        href = asset.get('href', '')
+        if href.startswith('s3://eurac-eo/'):
+            href = BUCKET + href[len('s3://eurac-eo/'):]
+        elif href and '://' not in href:
+            self_link = next((x['href'] for x in item.get('links', [])
+                              if x.get('rel') == 'self' and x.get('href')), '')
+            href = urljoin(self_link, href) if self_link else ''
+        canonical = BUCKET + COLLECTION + '/' + quote(item_id, safe='') + '.tif'
+        urls = list(dict.fromkeys(u for u in (href, canonical) if u.startswith('https://')))
+        return item_id, urls, asset, item.get('properties', {})
+
+    @staticmethod
+    def dates_in_key(key):
+        import re
+        found = set()
+        for m in re.finditer(r'(?<!\d)((?:19|20)\d{2})[-_/]?([01]\d)[-_/]?([0-3]\d)(?!\d)', key):
+            try:
+                found.add(date(*map(int, m.groups())))
+            except ValueError:
+                pass
+        return found
+
+    def build_index(self):
+        """List public S3 object keys, with full pagination; do this at most once."""
+        from xml.etree import ElementTree as ET
+        self.index = {}
+        samples = []
+        token = None
+        seen = set()
+        count = 0
+        try:
+            while True:
+                params = {'list-type': '2', 'prefix': COLLECTION + '/', 'max-keys': '1000'}
+                if token:
+                    params['continuation-token'] = token
+                r = self.session.get(BUCKET, params=params, timeout=(10, 45))
+                if not r.ok:
+                    raise RuntimeError(f'S3 list HTTP {r.status_code}: {r.text[:500]}')
+                root = ET.fromstring(r.content)
+                if root.tag.split('}')[-1] != 'ListBucketResult':
+                    raise RuntimeError(f'Unexpected S3 list response: {root.tag}')
+                for node in root.findall('./{*}Contents/{*}Key'):
+                    key = node.text or ''
+                    if not key.startswith(COLLECTION + '/') or not key.lower().endswith(('.tif','.tiff')):
+                        continue
+                    count += 1
+                    if len(samples) < 5:
+                        samples.append(key)
+                    dates = self.dates_in_key(key)
+                    if len(dates) == 1:
+                        self.index.setdefault(next(iter(dates)), []).append(key)
+                if (root.findtext('./{*}IsTruncated') or '').lower() != 'true':
+                    break
+                token = root.findtext('./{*}NextContinuationToken')
+                if not token or token in seen:
+                    raise RuntimeError('Invalid S3 pagination token')
+                seen.add(token)
+                if len(seen) > 100:
+                    raise RuntimeError('S3 catalog exceeds 100 pages; aborting')
+            LOG.info('S3M S3 index: %d TIFF objects, %d recognizable dates; sample keys: %s',
+                     count, len(self.index), samples)
+            if not self.index:
+                raise RuntimeError(f'No recognizable dated S3M TIFF keys; sample keys: {samples}')
+        except Exception as exc:
+            self.index = {}
+            self.index_error = str(exc)
+            LOG.warning('Public S3 listing unavailable: %s', exc)
+
+    def discover_template(self):
+        """Infer a key pattern only from >=2 catalog items with known dates."""
+        self.template_checked = True
+        patterns = {}
+        for route in ('collection', 'search'):
+            try:
+                items = self.features(route)
+            except Exception as exc:
+                LOG.warning('STAC unfiltered %s failed: %s', route, exc)
+                continue
+            LOG.info('STAC unfiltered %s sample IDs: %s', route,
+                     [i.get('id') for i in items[:5]])
+            for item in items:
+                day = self.item_date(item)
+                if day is None:
+                    continue
+                item_id = str(item.get('id', ''))
+                for fmt in ('%Y-%m-%d','%Y%m%d','%Y_%m_%d'):
+                    stamp = day.strftime(fmt)
+                    if item_id.count(stamp) != 1:
+                        continue
+                    pre, post = item_id.split(stamp)
+                    patterns.setdefault((pre,post,fmt),set()).add(day)
+            proven = [p for p,days in patterns.items() if len(days) >= 2]
+            if len(proven) == 1:
+                self.template = proven[0]
+                LOG.info('S3M verified item naming template: %s', self.template)
+                return
+
+    def resolve(self, day):
+        errors = []
+        # If a public object index is available, avoid unnecessary STAC calls.
+        if self.index is not None and day in self.index:
+            return self.index_result(day)
+        for route in list(self.routes):
+            try:
+                items = self.features(route, day)
+                matched = [i for i in items if self.item_date(i) == day]
+                if len(matched) == 1:
+                    return self.item_result(matched[0])
+                if len(matched) > 1:
+                    raise RuntimeError(f'Ambiguous STAC date {day}: {[i.get("id") for i in matched]}')
+                errors.append(f'STAC {route}: {len(items)} items, none dated {day}')
+            except Exception as exc:
+                errors.append(f'STAC {route}: {exc}')
+        if self.index is None:
+            self.build_index()
+        if day in self.index:
+            return self.index_result(day)
+        errors.append(f'S3 listing: {self.index_error or "no matching dated object"}')
+        # A public bucket can allow GET on objects but disallow listing.
+        if not self.template_checked:
+            self.discover_template()
+        if self.template is not None:
+            pre,post,fmt = self.template
+            item_id = pre + day.strftime(fmt) + post
+            url = BUCKET + COLLECTION + '/' + quote(item_id, safe='') + '.tif'
+            # Verify the actual object before returning; do not presume existence.
+            try:
+                with self.session.get(url, headers={'Range':'bytes=0-7'},
+                                      stream=True, timeout=(10,30)) as r:
+                    if r.status_code not in (200,206):
+                        raise RuntimeError(f'HTTP {r.status_code}: {r.text[:300]}')
+                    header = r.raw.read(4)
+                    if header not in (b'II*\x00',b'MM\x00*',b'II+\x00',b'MM\x00+'):
+                        raise RuntimeError(f'Not a TIFF header: {header!r}')
+                return item_id,[url],{}, {'datetime':f'{day}T00:00:00Z',
+                                          'discovery':'catalog-derived key; TIFF header checked'}
+            except Exception as exc:
+                errors.append(f'S3 derived object {url}: {exc}')
+        else:
+            errors.append('No independently established filename template')
+        raise RuntimeError(f'S3M {day}: public data discovery failed. ' + ' | '.join(errors))
+
+    def index_result(self, day):
+        keys = list(dict.fromkeys(self.index[day]))
+        if len(keys) != 1:
+            raise RuntimeError(f'S3M {day}: ambiguous dated S3 objects: {keys[:10]}')
+        key = keys[0]
+        return Path(key).stem, [BUCKET + quote(key,safe='/')], {}, {
+            'datetime':f'{day}T00:00:00Z','discovery':'public S3 object listing'}
+
+
 def open_catalog():
-    from pystac_client import Client
-    catalog = Client.open(STAC_URL)
-    collection = catalog.get_collection(COLLECTION)
-    return catalog, collection.to_dict()
+    resolver = S3MResolver()
+    return resolver, resolver.collection
 
 
 def find_s3m(catalog, day):
-    interval = f'{day}T00:00:00Z/{day}T23:59:59Z'
-    query = dict(collections=[COLLECTION], datetime=interval, max_items=5)
-    try:
-        items = list(catalog.search(**query).items())
-    except Exception as exc:
-        LOG.warning('STAC POST search failed (%s); trying GET.', exc)
-        items = list(catalog.search(method='GET', **query).items())
-    if len(items) != 1:
-        raise RuntimeError(f'S3M {day}: expected 1 raster, found {len(items)}: '
-                           f'{[i.id for i in items]}')
-    item = items[0]
-    asset = item.assets.get(COLLECTION)
-    if asset is None:
-        candidates = [a for a in item.assets.values()
-                      if '.tif' in a.href.lower()]
-        if len(candidates) != 1:
-            raise RuntimeError(f'S3M {day}: ambiguous assets {list(item.assets)}')
-        asset = candidates[0]
-    href = asset.get_absolute_href() or asset.href
-    canonical = BUCKET + COLLECTION + '/' + quote(item.id, safe='') + '.tif'
-    urls = list(dict.fromkeys([u for u in (href, canonical)
-                              if u.startswith('https://')]))
-    return item.id, urls, asset.extra_fields, item.properties
+    return catalog.resolve(day)
 
 
 def to_metres(unit):
