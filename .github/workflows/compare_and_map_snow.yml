@@ -1,0 +1,86 @@
+name: Vergelijk ICON-D2 en maak 6 sneeuwkaarten
+
+on:
+  workflow_dispatch:
+    inputs:
+      s3m_unit:
+        description: "Eenheid S3M-sneeuwdikte"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - m
+          - cm
+          - mm
+
+permissions:
+  contents: read
+
+jobs:
+  snow-anomaly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      MPLBACKEND: Agg
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements_snow_anomaly.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements_snow_anomaly.txt
+          pip install basemap
+
+      - name: Restore S3M cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            snow_anomaly_results/cache/S3M_*.npy
+            snow_anomaly_results/cache/climatology_*.npz
+          key: s3m-1209-1991-2020-${{ inputs.s3m_unit }}-${{ hashFiles('alps_snow_anomaly.py') }}
+
+      - name: Test scripts
+        id: tests
+        run: |
+          python validate_icon_d2_s3m.py --self-test
+          python alps_snow_anomaly.py --self-test
+
+      - name: Generate six Alpine snow anomaly maps
+        run: |
+          python alps_snow_anomaly.py \
+            --target-date 2026-12-09 \
+            --s3m-unit "${{ inputs.s3m_unit }}" \
+            --output snow_anomaly_results
+
+      - name: Compare ICON-D2 and S3M
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
+        run: |
+          python validate_icon_d2_s3m.py \
+            --december-window \
+            --s3m-unit "${{ inputs.s3m_unit }}" \
+            --output comparison_results
+
+      - name: Upload maps and validation results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpine-snow-anomalies-and-validation
+          path: |
+            snow_anomaly_results/
+            comparison_results/
+            !snow_anomaly_results/cache/**
+          retention-days: 30
+          if-no-files-found: warn
