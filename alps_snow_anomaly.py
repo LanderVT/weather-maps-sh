@@ -13,7 +13,8 @@ import json
 import logging
 from pathlib import Path
 import traceback
-from urllib.parse import quote
+import re
+import tempfile
 
 import numpy as np
 import requests
@@ -25,7 +26,11 @@ from rasterio.warp import reproject
 
 STAC_URL = 'https://stac.eurac.edu/'
 COLLECTION = 'S3M-Alps_HS'
-BUCKET = 'https://eurac-eo.s3-eu-west-1.amazonaws.com/'
+COG_BASE = 'https://eo-adrop.s3.scientificnet.org/A-DROP/WP1/S3M-Alps_HS/'
+S3M_FIRST = date(1950, 9, 1)
+S3M_LAST = date(2025, 12, 31)
+# Confirmed by the collection and HS_19501231 item supplied from Eurac.
+S3M_UNIT_METADATA = {'eo:bands': [{'name': 'HS', 'common_name': 'HS [m]'}]}
 WEST, EAST, SOUTH, NORTH, RES = 5.0, 17.25, 43.65, 48.85, 0.025
 WIDTH = round((EAST - WEST) / RES)
 HEIGHT = round((NORTH - SOUTH) / RES)
@@ -55,212 +60,56 @@ def session_with_retry():
 
 
 class S3MResolver:
-    """Read-only public catalog and object-store discovery. No guessed date keys."""
+    """Resolve exact daily items; no date-filter searches or bucket listing."""
     def __init__(self):
         self.session = session_with_retry()
-        self.collection = {}
-        self.index = None
-        self.index_error = None
-        self.template = None
-        self.template_checked = False
-        self.routes = ['collection', 'search']
-        self.session.headers.update({'User-Agent': 'Alpine-snow-research/3.0',
-                                     'Accept': 'application/json, */*'})
+        self.session.headers.update({'User-Agent': 'Alpine-snow-research/4.0'})
+        # Do not depend on STAC availability for the published product units.
+        self.collection = {'id': COLLECTION, 'summaries': S3M_UNIT_METADATA}
+        self.stac_available = True
         try:
-            self.collection = self.get_json(STAC_URL + 'collections/' + COLLECTION)
+            collection = self.get_json(STAC_URL + 'collections/' + COLLECTION)
+            if collection.get('id') != COLLECTION:
+                raise RuntimeError('Unexpected STAC collection')
+            self.collection = collection
         except Exception as exc:
-            LOG.warning('STAC collection metadata unavailable: %s', exc)
+            LOG.warning('STAC collection unavailable; use documented COG paths: %s', exc)
 
-    def get_json(self, url, params=None):
-        r = self.session.get(url, params=params, timeout=(10, 30))
+    def get_json(self, url):
+        r = self.session.get(url, headers={'Accept': 'application/json'}, timeout=(10, 30))
         if not r.ok:
             raise RuntimeError(f'HTTP {r.status_code} {r.url}: {r.text[:350]}')
         return r.json()
 
-    def features(self, route, day=None):
-        params = {'limit': 5 if day else 20}
-        if route == 'collection':
-            url = STAC_URL + 'collections/' + COLLECTION + '/items'
-        else:
-            url = STAC_URL + 'search'
-            params['collections'] = COLLECTION
-        if day is not None:
-            params['datetime'] = f'{day}T00:00:00Z/{day}T23:59:59.999Z'
-        data = self.get_json(url, params)
-        items = data.get('features')
-        if not isinstance(items, list):
-            raise RuntimeError(f'{route}: no FeatureCollection features; keys={list(data)}')
-        return items
-
-    @staticmethod
-    def item_date(item):
-        p = item.get('properties', {})
-        stamp = p.get('datetime') or p.get('start_datetime')
-        try:
-            return date.fromisoformat(str(stamp)[:10])
-        except ValueError:
-            return None
-
-    @staticmethod
-    def item_result(item):
-        from urllib.parse import urljoin
-        assets = item.get('assets', {})
-        asset = assets.get(COLLECTION)
-        if asset is None:
-            tifs = [a for a in assets.values() if '.tif' in a.get('href','').lower()]
-            if len(tifs) != 1:
-                raise RuntimeError(f'Ambiguous S3M assets: {list(assets)}')
-            asset = tifs[0]
-        item_id = str(item['id'])
-        href = asset.get('href', '')
-        if href.startswith('s3://eurac-eo/'):
-            href = BUCKET + href[len('s3://eurac-eo/'):]
-        elif href and '://' not in href:
-            self_link = next((x['href'] for x in item.get('links', [])
-                              if x.get('rel') == 'self' and x.get('href')), '')
-            href = urljoin(self_link, href) if self_link else ''
-        canonical = BUCKET + COLLECTION + '/' + quote(item_id, safe='') + '.tif'
-        urls = list(dict.fromkeys(u for u in (href, canonical) if u.startswith('https://')))
-        return item_id, urls, asset, item.get('properties', {})
-
-    @staticmethod
-    def dates_in_key(key):
-        import re
-        found = set()
-        for m in re.finditer(r'(?<!\d)((?:19|20)\d{2})[-_/]?([01]\d)[-_/]?([0-3]\d)(?!\d)', key):
-            try:
-                found.add(date(*map(int, m.groups())))
-            except ValueError:
-                pass
-        return found
-
-    def build_index(self):
-        """List public S3 object keys, with full pagination; do this at most once."""
-        from xml.etree import ElementTree as ET
-        self.index = {}
-        samples = []
-        token = None
-        seen = set()
-        count = 0
-        try:
-            while True:
-                params = {'list-type': '2', 'prefix': COLLECTION + '/', 'max-keys': '1000'}
-                if token:
-                    params['continuation-token'] = token
-                r = self.session.get(BUCKET, params=params, timeout=(10, 45))
-                if not r.ok:
-                    raise RuntimeError(f'S3 list HTTP {r.status_code}: {r.text[:500]}')
-                root = ET.fromstring(r.content)
-                if root.tag.split('}')[-1] != 'ListBucketResult':
-                    raise RuntimeError(f'Unexpected S3 list response: {root.tag}')
-                for node in root.findall('./{*}Contents/{*}Key'):
-                    key = node.text or ''
-                    if not key.startswith(COLLECTION + '/') or not key.lower().endswith(('.tif','.tiff')):
-                        continue
-                    count += 1
-                    if len(samples) < 5:
-                        samples.append(key)
-                    dates = self.dates_in_key(key)
-                    if len(dates) == 1:
-                        self.index.setdefault(next(iter(dates)), []).append(key)
-                if (root.findtext('./{*}IsTruncated') or '').lower() != 'true':
-                    break
-                token = root.findtext('./{*}NextContinuationToken')
-                if not token or token in seen:
-                    raise RuntimeError('Invalid S3 pagination token')
-                seen.add(token)
-                if len(seen) > 100:
-                    raise RuntimeError('S3 catalog exceeds 100 pages; aborting')
-            LOG.info('S3M S3 index: %d TIFF objects, %d recognizable dates; sample keys: %s',
-                     count, len(self.index), samples)
-            if not self.index:
-                raise RuntimeError(f'No recognizable dated S3M TIFF keys; sample keys: {samples}')
-        except Exception as exc:
-            self.index = {}
-            self.index_error = str(exc)
-            LOG.warning('Public S3 listing unavailable: %s', exc)
-
-    def discover_template(self):
-        """Infer a key pattern only from >=2 catalog items with known dates."""
-        self.template_checked = True
-        patterns = {}
-        for route in ('collection', 'search'):
-            try:
-                items = self.features(route)
-            except Exception as exc:
-                LOG.warning('STAC unfiltered %s failed: %s', route, exc)
-                continue
-            LOG.info('STAC unfiltered %s sample IDs: %s', route,
-                     [i.get('id') for i in items[:5]])
-            for item in items:
-                day = self.item_date(item)
-                if day is None:
-                    continue
-                item_id = str(item.get('id', ''))
-                for fmt in ('%Y-%m-%d','%Y%m%d','%Y_%m_%d'):
-                    stamp = day.strftime(fmt)
-                    if item_id.count(stamp) != 1:
-                        continue
-                    pre, post = item_id.split(stamp)
-                    patterns.setdefault((pre,post,fmt),set()).add(day)
-            proven = [p for p,days in patterns.items() if len(days) >= 2]
-            if len(proven) == 1:
-                self.template = proven[0]
-                LOG.info('S3M verified item naming template: %s', self.template)
-                return
-
     def resolve(self, day):
-        errors = []
-        # If a public object index is available, avoid unnecessary STAC calls.
-        if self.index is not None and day in self.index:
-            return self.index_result(day)
-        for route in list(self.routes):
+        if not S3M_FIRST <= day <= S3M_LAST:
+            raise ValueError(f'S3M date {day} outside {S3M_FIRST} to {S3M_LAST}')
+        item_id = f'HS_{day:%Y%m%d}'
+        direct = COG_BASE + item_id + '_cog.tif'
+        props = {'datetime': f'{day}T00:00:00Z',
+                 'discovery': 'documented COG path inferred from HS_19501231'}
+        asset = dict(S3M_UNIT_METADATA)
+        # Exact item lookup follows the portal example. If it is blocked,
+        # use the date-keyed object directly; its bytes are still verified.
+        if self.stac_available:
             try:
-                items = self.features(route, day)
-                matched = [i for i in items if self.item_date(i) == day]
-                if len(matched) == 1:
-                    return self.item_result(matched[0])
-                if len(matched) > 1:
-                    raise RuntimeError(f'Ambiguous STAC date {day}: {[i.get("id") for i in matched]}')
-                errors.append(f'STAC {route}: {len(items)} items, none dated {day}')
+                item = self.get_json(f'{STAC_URL}collections/{COLLECTION}/items/{item_id}')
+                p = item.get('properties', {})
+                if (item.get('id') != item_id or item.get('collection') != COLLECTION
+                        or str(p.get('datetime', ''))[:10] != str(day)):
+                    raise RuntimeError('STAC response has wrong item ID, collection or date')
+                a = item['assets']['data']
+                href = a['href']
+                if not href.startswith('https://'):
+                    raise RuntimeError('Expected HTTPS data asset')
+                asset = {**S3M_UNIT_METADATA, **a}
+                props = {**p, 'discovery': 'exact STAC item data asset'}
+                return item_id, list(dict.fromkeys([href, direct])), asset, props
             except Exception as exc:
-                errors.append(f'STAC {route}: {exc}')
-        if self.index is None:
-            self.build_index()
-        if day in self.index:
-            return self.index_result(day)
-        errors.append(f'S3 listing: {self.index_error or "no matching dated object"}')
-        # A public bucket can allow GET on objects but disallow listing.
-        if not self.template_checked:
-            self.discover_template()
-        if self.template is not None:
-            pre,post,fmt = self.template
-            item_id = pre + day.strftime(fmt) + post
-            url = BUCKET + COLLECTION + '/' + quote(item_id, safe='') + '.tif'
-            # Verify the actual object before returning; do not presume existence.
-            try:
-                with self.session.get(url, headers={'Range':'bytes=0-7'},
-                                      stream=True, timeout=(10,30)) as r:
-                    if r.status_code not in (200,206):
-                        raise RuntimeError(f'HTTP {r.status_code}: {r.text[:300]}')
-                    header = r.raw.read(4)
-                    if header not in (b'II*\x00',b'MM\x00*',b'II+\x00',b'MM\x00+'):
-                        raise RuntimeError(f'Not a TIFF header: {header!r}')
-                return item_id,[url],{}, {'datetime':f'{day}T00:00:00Z',
-                                          'discovery':'catalog-derived key; TIFF header checked'}
-            except Exception as exc:
-                errors.append(f'S3 derived object {url}: {exc}')
-        else:
-            errors.append('No independently established filename template')
-        raise RuntimeError(f'S3M {day}: public data discovery failed. ' + ' | '.join(errors))
-
-    def index_result(self, day):
-        keys = list(dict.fromkeys(self.index[day]))
-        if len(keys) != 1:
-            raise RuntimeError(f'S3M {day}: ambiguous dated S3 objects: {keys[:10]}')
-        key = keys[0]
-        return Path(key).stem, [BUCKET + quote(key,safe='/')], {}, {
-            'datetime':f'{day}T00:00:00Z','discovery':'public S3 object listing'}
+                LOG.warning('Exact STAC item %s unavailable; try %s: %s', item_id, direct, exc)
+                if 'HTTP 403' in str(exc) or 'HTTP 401' in str(exc):
+                    self.stac_available = False
+        return item_id, [direct], asset, props
 
 
 def open_catalog():
@@ -285,15 +134,20 @@ def to_metres(unit):
 
 
 def read_units(meta):
-    """Read explicit unit fields only; never infer units from a depth range."""
+    """Read explicit unit fields and HS [m] from the STAC band metadata."""
     if not isinstance(meta, dict):
         return []
     found = [meta.get('unit'), meta.get('units')]
-    for key in ('raster:bands', 'bands'):
+    for entry in (meta.get('title'), meta.get('common_name'), meta.get('name')):
+        if isinstance(entry, str):
+            match = re.fullmatch(r'HS\s*\[([^\]]+)\]', entry.strip(), flags=re.I)
+            if match:
+                found.append(match.group(1))
+    for key in ('raster:bands', 'bands', 'eo:bands'):
         if isinstance(meta.get(key), list):
             for band in meta[key]:
-                if isinstance(band, dict):
-                    found += [band.get('unit'), band.get('units')]
+                found += read_units(band)
+    found += read_units(meta.get('summaries')) if isinstance(meta.get('summaries'), dict) else []
     return [x for x in found if x is not None]
 
 
@@ -309,8 +163,7 @@ def raster_metadata(ds, extra, props, collection):
         assets = collection.get(key, {})
         if isinstance(assets, dict):
             collection_units += read_units(assets.get(COLLECTION, {}))
-    if not any(to_metres(u) is not None for u in units):
-        units += collection_units
+    units += collection_units
     return {'raster_units':list(ds.units), 'unit_candidates':units,
             'band_scale':ds.scales[0], 'band_offset':ds.offsets[0],
             'nodata':ds.nodata, 'dtype':ds.dtypes[0], 'crs':str(ds.crs),
@@ -362,20 +215,49 @@ def raster_grid(ds, factor):
     return check_depth(a, 'S3M')
 
 
+def download_cog(session, url, path):
+    """Use the documented HTTPS GET; read a local GeoTIFF without range requests."""
+    with session.get(url, stream=True, timeout=(15, 90)) as response:
+        if not response.ok:
+            raise RuntimeError(f'COG HTTP {response.status_code} {url}: {response.text[:350]}')
+        chunks = response.iter_content(chunk_size=1024*1024)
+        first = next(chunks, b'')
+        if first[:4] not in (b'II*\x00', b'MM\x00*', b'II+\x00', b'MM\x00+'):
+            raise RuntimeError(f'Not a TIFF response at {url}: {first[:150]!r}')
+        n = len(first)
+        with path.open('wb') as f:
+            f.write(first)
+            for chunk in chunks:
+                if chunk:
+                    f.write(chunk)
+                    n += len(chunk)
+        LOG.info('Downloaded %s (%d bytes)', path.name, n)
+
+
 def with_s3m_raster(catalog, collection, day, unit, out, callback):
-    """Open the COG and run callback(ds, factor); retain diagnostic metadata."""
+    """Download a local COG, check the unit and run the supplied raster callback."""
     item, urls, extra, props = find_s3m(catalog, day)
     errors = []
     for url in urls:
         LOG.info('S3M %s: %s', day, url)
         try:
-            with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN='EMPTY_DIR',
-                              GDAL_HTTP_MAX_RETRY='3', GDAL_HTTP_RETRY_DELAY='2',
-                              CPL_VSIL_CURL_ALLOWED_EXTENSIONS='.tif,.tiff'):
-                with rasterio.open(url) as ds:
+            # A single complete download avoids GDAL HEAD/range requirements
+            # and is efficient for sampling many points on the same COG.
+            with tempfile.TemporaryDirectory(prefix='s3m-') as tmp:
+                local = Path(tmp) / f'{item}_cog.tif'
+                download_cog(catalog.session, url, local)
+                with rasterio.open(local) as ds:
+                    if ds.crs is None or ds.crs.to_epsg() != 4326:
+                        raise RuntimeError(f'Unexpected S3M CRS: {ds.crs}')
+                    if (ds.height, ds.width) != (1304, 2868):
+                        raise RuntimeError(f'Unexpected S3M raster shape: {(ds.height, ds.width)}')
+                    if not np.allclose(tuple(ds.transform)[:6], [.005, 0., 3.6, 0., -.005, 49.18],
+                                       rtol=0., atol=1e-6):
+                        raise RuntimeError(f'Unexpected S3M raster transform: {ds.transform}')
+                    if ds.nodata != -9999:
+                        raise RuntimeError(f'Unexpected S3M nodata: {ds.nodata}')
                     meta = raster_metadata(ds, extra, props, collection)
                     meta.update(date=str(day), item=item, url=url)
-                    # A sample of stored values helps diagnose absent metadata.
                     small = ds.read(1, out_shape=(min(ds.height,128),min(ds.width,128)),
                                     masked=True).compressed()
                     small = small[np.isfinite(small)]
@@ -387,17 +269,19 @@ def with_s3m_raster(catalog, collection, day, unit, out, callback):
                     result = callback(ds, factor)
                     return result, {'date':str(day),'model':COLLECTION,'item':item,
                                     'url':url,'unit_to_m':factor,
-                                    'scale':ds.scales[0],'offset':ds.offsets[0]}
+                                    'scale':ds.scales[0],'offset':ds.offsets[0],
+                                    'discovery': props.get('discovery')}
         except S3MUnitError:
             raise
-        except rasterio.errors.RasterioIOError as exc:
+        except (requests.RequestException, rasterio.errors.RasterioIOError, RuntimeError) as exc:
             errors.append(f'{url}: {exc}')
+            LOG.warning('S3M asset failed: %s', errors[-1])
     raise RuntimeError(f'Unable to open S3M raster {day}: {errors}')
 
 
 def load_s3m(catalog, collection, day, cache, unit, out, audit):
     # Version cache entries because unit checks and provenance changed.
-    path = cache/f'S3M_v2_{day:%Y%m%d}_{unit}.npy'
+    path = cache/f'S3M_v4_{day:%Y%m%d}_{unit}.npy'
     meta = path.with_suffix('.json')
     if path.exists() and meta.exists():
         a = np.load(path, allow_pickle=False)
@@ -554,7 +438,7 @@ def save_map(a, day, metric, source, out):
     fig.colorbar(im,ax=ax,orientation='horizontal',fraction=.055,pad=.07,
                  extend='both',label=label(metric))
     fig.suptitle('Sneeuwhoogte in de Alpen',fontsize=17,fontweight='bold')
-    fig.text(.5,.002,'S3M-Alps / Eurac Research | DWD ICON-D2 (2026) | normaal >= 20 cm',
+    fig.text(.5,.002,'S3M-Alps (CIMA / Eurac, A-DROP, CC BY-SA 4.0) | DWD ICON-D2 (2026) | normaal >= 20 cm',
              ha='center',fontsize=8)
     fig.savefig(out/f'sneeuwhoogte_anomalie_{metric}_{day:%Y%m%d}.png',dpi=170)
     plt.close(fig)
@@ -591,6 +475,15 @@ def self_test():
     assert np.isnan(pct[0,2]) and np.isnan(pct[1,1])
     assert np.isclose(anomaly(depth,normal,'cm')[0,0],20)
     assert s3m_factor('auto',{'unit_candidates':['cm']})==.01
+    assert s3m_factor('auto', {'unit_candidates': read_units(S3M_UNIT_METADATA)}) == 1.
+    resolver = S3MResolver.__new__(S3MResolver)
+    resolver.stac_available = False
+    item, urls, extra, props = resolver.resolve(date(1950,12,31))
+    assert item == 'HS_19501231'
+    assert urls == ['https://eo-adrop.s3.scientificnet.org/A-DROP/WP1/S3M-Alps_HS/HS_19501231_cog.tif']
+    assert read_units(extra) == ['m']
+    item, urls, _, _ = resolver.resolve(date(2025,12,9))
+    assert urls[0].endswith('/HS_20251209_cog.tif')
     try:
         s3m_factor('auto',{'unit_candidates':[]})
     except S3MUnitError:
@@ -658,6 +551,7 @@ def run(args):
             '2021-2025: S3M compared with its own 1991-2020 normal.\n'
             '2026: uncalibrated ICON-D2 vs S3M, provisional.\n'
             'Reference: same calendar day, >=27 valid years; normal >=20 cm.\n'
+            'S3M-Alps: CIMA / Eurac, A-DROP, CC BY-SA 4.0; https://edp-portal.eurac.edu/discovery/S3M-Alps_HS.\n'
             'Common plotting grid 0.025 degrees; model-to-model comparison, not observations.\n',
             encoding='utf-8')
         if failures:
